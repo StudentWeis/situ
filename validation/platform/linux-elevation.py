@@ -53,7 +53,17 @@ def main():
                 if stat.S_IMODE(meta.st_mode) != 0o600 or meta.st_uid != 0 or sudo('cat', target) != contents:
                     raise RuntimeError('worker did not publish verified private contents')
             run('apply')
-            print('verified native worker create, digest-bound replace, private read and ledger receipt')
+            # A non-elevated plan cannot read this root-owned preimage. The
+            # worker must still reject a replacement if the target has drifted.
+            source.write_bytes(b'third')
+            digest = run('plan')['plan_digest']
+            other = Path(temp) / 'external-value'
+            other.write_bytes(b'changed outside situ')
+            sudo('install', '-o', 'root', '-g', 'root', '-m', '0600', other, target)
+            rejected = subprocess.run(cli + ['apply', '--expect-plan', digest], capture_output=True, timeout=130)
+            if rejected.returncode not in (1, 3) or sudo('cat', target) != other.read_bytes():
+                raise RuntimeError('stale privileged replacement did not preserve the external edit')
+            print('verified native worker create, replace, inspect and refusal of a stale preimage')
     finally:
         # The fresh VM is destroyed by the caller. Never recursively delete policy roots.
         sudo('rm', '-f', helper)

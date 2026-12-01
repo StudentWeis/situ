@@ -49,11 +49,14 @@ for line in Path(sys.argv[1]).read_bytes().splitlines():
 if not root_seen:
     sys.exit('mountinfo has no root mount')
 PY
-guest bash -ec 'test -z "${SSH_AUTH_SOCK:-}"; sudo apt-get update; sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cargo rustc build-essential pkg-config libssl-dev zlib1g-dev python3 dconf-cli dconf-service dbus-daemon python3-gi; sudo touch /run/situ-acceptance-vm; mkdir -m 700 /tmp/situ-src /tmp/situ-profile'
+guest bash -ec 'test -z "${SSH_AUTH_SOCK:-}"; sudo apt-get update; sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates build-essential pkg-config libssl-dev zlib1g-dev python3 dconf-cli dconf-service dbus-daemon python3-gi; sudo touch /run/situ-acceptance-vm; mkdir -m 700 /tmp/situ-src /tmp/situ-profile'
 # Stream only build inputs to the local VM. No .git, target, dotfiles or host home.
-(cd "$root" && { printf '%s\0' Cargo.toml Cargo.lock Makefile validation/platform/accept.py validation/platform/linux-service.py validation/platform/linux-elevation.py; find crates -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.lua' -o -name '*.hex' \) -print0; } | COPYFILE_DISABLE=1 tar --no-xattrs --null -T - -cf -) | guest tar xf - -C /tmp/situ-src
+(cd "$root" && { printf '%s\0' Cargo.toml Cargo.lock rust-toolchain.toml Makefile validation/platform/accept.py validation/platform/linux-service.py validation/platform/linux-elevation.py; find crates -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.lua' -o -name '*.hex' \) -print0; } | COPYFILE_DISABLE=1 tar --no-xattrs --null -T - -cf -) | guest tar xf - -C /tmp/situ-src
+# The image's distro rustc may be older than the workspace rust-version.
+# Install as the guest user, then pass real binaries to the isolated fixture.
+guest bash -ec 'cd /tmp/situ-src; curl --proto "=https" -fsSLo /tmp/rustup-init https://static.rust-lang.org/rustup/dist/aarch64-unknown-linux-gnu/rustup-init; chmod 700 /tmp/rustup-init; /tmp/rustup-init -y --no-modify-path --default-toolchain none; "$HOME/.cargo/bin/rustup" show active-toolchain'
 result=0
-guest bash -ec 'cd /tmp/situ-src; export XDG_CONFIG_HOME=/tmp/situ-profile; dbus-run-session -- python3 validation/platform/accept.py /tmp/release --disposable-native' || result=$?
+guest bash -ec 'cd /tmp/situ-src; export PATH="$(dirname "$("$HOME/.cargo/bin/rustup" which rustc)"):$PATH"; export XDG_CONFIG_HOME=/tmp/situ-profile; dbus-run-session -- python3 validation/platform/accept.py /tmp/release --disposable-native' || result=$?
 if guest test -x /tmp/release/situ; then
   mkdir -m 700 "$out"
   guest tar cf - -C /tmp/release . | tar xf - -C "$out"

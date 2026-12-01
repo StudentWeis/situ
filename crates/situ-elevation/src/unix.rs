@@ -55,9 +55,37 @@ pub(crate) fn directory(parts: &[&str]) -> io::Result<File> {
 }
 
 #[cfg(target_os = "linux")]
-fn installation() -> io::Result<()> {
-    let dir = directory(&["usr", "bin"])?;
-    for name in ["sudo", "situ-elevation-worker"] {
+fn installation() -> io::Result<&'static str> {
+    let bin = directory(&["usr", "bin"])?;
+    // Ubuntu selects its sudo implementation through two root-managed links.
+    // Accept only that layout or a regular /usr/bin/sudo; never use PATH or
+    // follow an arbitrary chain. Execute the validated leaf, not the selector.
+    let selector = fs::statat(&bin, "sudo", AtFlags::SYMLINK_NOFOLLOW)?;
+    let (launcher, parent, leaf) = if FileType::from_raw_mode(selector.st_mode) == FileType::Symlink
+    {
+        if selector.st_uid != 0
+            || fs::readlinkat(&bin, "sudo", Vec::new())?.as_bytes() != b"/etc/alternatives/sudo"
+        {
+            return Err(denied());
+        }
+        let alternatives = directory(&["etc", "alternatives"])?;
+        let link = fs::statat(&alternatives, "sudo", AtFlags::SYMLINK_NOFOLLOW)?;
+        if link.st_uid != 0 || FileType::from_raw_mode(link.st_mode) != FileType::Symlink {
+            return Err(denied());
+        }
+        match fs::readlinkat(&alternatives, "sudo", Vec::new())?.as_bytes() {
+            b"/usr/lib/cargo/bin/sudo" => (
+                "/usr/lib/cargo/bin/sudo",
+                directory(&["usr", "lib", "cargo", "bin"])?,
+                "sudo",
+            ),
+            b"/usr/bin/sudo.ws" => ("/usr/bin/sudo.ws", bin.try_clone()?, "sudo.ws"),
+            _ => return Err(denied()),
+        }
+    } else {
+        ("/usr/bin/sudo", bin.try_clone()?, "sudo")
+    };
+    for (dir, name, worker) in [(parent, leaf, false), (bin, "situ-elevation-worker", true)] {
         let handle = fs::openat(
             &dir,
             name,
@@ -70,12 +98,12 @@ fn installation() -> io::Result<()> {
             || st.st_uid != 0
             || st.st_mode & 0o022 != 0
             || st.st_mode & 0o111 == 0
-            || (name != "sudo" && (st.st_mode & 0o6000 != 0 || st.st_nlink != 1))
+            || (worker && (st.st_mode & 0o6000 != 0 || st.st_nlink != 1))
         {
             return Err(denied());
         }
     }
-    Ok(())
+    Ok(launcher)
 }
 
 fn inspect(dir: &File, name: &str, owner: u32) -> io::Result<plan::Observation> {
@@ -413,10 +441,16 @@ impl Client {
         let frame = plan::encode(&ops, seed[..32].try_into().map_err(|_| denied())?)?;
         let name = blake3::hash(&seed[32..]).to_hex().to_string();
         let digest = blake3::hash(&frame).to_hex().to_string();
-        installation()?;
+        #[cfg(target_os = "linux")]
+        let launcher = installation()?;
+        #[cfg(target_os = "macos")]
+        let launcher = {
+            installation()?;
+            "/usr/bin/sudo"
+        };
         let (listener, _endpoint) = bind(&name)?;
         listener.set_nonblocking(true)?;
-        let child = Command::new("/usr/bin/sudo")
+        let child = Command::new(launcher)
             .args([
                 "-k",
                 "-u",
