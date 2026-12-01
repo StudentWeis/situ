@@ -1,0 +1,36 @@
+[package]
+name = "situ-lua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+glob = "0.3"
+cap-std = "4"
+cap-fs-ext = "4"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+situ-protocol = { path = "../situ-protocol" }
+mlua = { version = "0.11", features = ["lua54", "vendored", "serde", "error-send"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+situ-pack = { path = "../situ-pack" }
+situ-pal = { path = "../situ-pal" }
+tempfile = "3"
+toml = "0.8"
+rust-ini = "0.21"
+which = "8"
+
+[target.'cfg(windows)'.dependencies]
+known-folders = "1"
+renamore = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[lints]
+workspace = true

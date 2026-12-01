@@ -1,0 +1,204 @@
+//! Wire contract shared by native, Lua and JSON-over-stdio extensions.
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum TypedValue {
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(String),
+    Array(Vec<TypedValue>),
+    Object(BTreeMap<String, TypedValue>),
+    Null,
+    RegDword(u32),
+    RegQword(u64),
+    RegExpandSz(String),
+    RegMultiSz(Vec<String>),
+    RegBinary(Vec<u8>),
+    Gvariant {
+        signature: String,
+        text: String,
+    },
+    Record {
+        primary_key: String,
+        fields: BTreeMap<String, TypedValue>,
+    },
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Origin {
+    pub file: String,
+    pub line: usize,
+    pub column: usize,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Warning {
+    pub code: String,
+    pub message: String,
+    pub origin: Option<Origin>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Concurrency {
+    Atomic,
+    Quiescence,
+    BestEffort,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Files,
+    Stores,
+    Activate,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Capabilities {
+    pub read: bool,
+    pub apply: bool,
+    pub unset: bool,
+    pub pull: bool,
+    pub requires_elevation: bool,
+    pub stage: Stage,
+    pub concurrency: Concurrency,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Claim {
+    pub kind: String,
+    pub param: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Description {
+    pub params_schema: Value,
+    pub claims: Vec<Claim>,
+    pub capabilities: Option<Capabilities>,
+    #[serde(default)]
+    pub sandbox_read_paths: Vec<String>,
+    #[serde(default)]
+    pub dynamic_paths: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Activation {
+    Active,
+    PendingActivation,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Observation {
+    pub key: String,
+    pub value: Option<TypedValue>,
+    pub activation: Activation,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct WriteIntent {
+    pub op_id: String,
+    pub key: String,
+    pub expected: Option<TypedValue>,
+    pub value: Option<TypedValue>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CommitOutcome {
+    Committed { activation: Activation },
+    NotCommitted,
+    Unknown,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct WriteResult {
+    pub key: String,
+    pub op_id: String,
+    #[serde(flatten)]
+    pub outcome: CommitOutcome,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Batch<T> {
+    pub items: Vec<T>,
+    #[serde(default)]
+    pub warnings: Vec<Warning>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Dispatch {
+    pub attempt_id: String,
+    pub receipt: Value,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviousAttempt {
+    Settled,
+    NotCommitted,
+    InFlight,
+    #[default]
+    Unknown,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetState {
+    Ok,
+    Pending,
+    Activating,
+    Skipped,
+    Blocked,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct InspectRequest {
+    pub params: Value,
+    pub watch_resolved: Vec<String>,
+    pub input_hash: String,
+    pub last_input_hash: Option<String>,
+    pub input_changed: bool,
+    pub in_progress: bool,
+    pub attempt_hash: Option<String>,
+    pub pending_dispatches: Vec<Dispatch>,
+    pub home: String,
+    pub isolated_home: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct InspectResponse {
+    pub status: TargetState,
+    #[serde(default)]
+    pub previous_attempt: PreviousAttempt,
+    #[serde(default)]
+    pub warnings: Vec<Warning>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ApplyResponse {
+    pub committed: bool,
+    #[serde(default)]
+    pub settled: bool,
+    #[serde(default)]
+    pub receipt: Value,
+    #[serde(default)]
+    pub warnings: Vec<Warning>,
+}
+pub trait Store {
+    type Error;
+    fn describe(&self) -> Result<Description, Self::Error>;
+    fn read_batch(
+        &self,
+        params: &Value,
+        keys: &[String],
+    ) -> Result<Batch<Observation>, Self::Error>;
+    fn apply_batch(
+        &self,
+        params: &Value,
+        intents: &[WriteIntent],
+    ) -> Result<Batch<WriteResult>, Self::Error>;
+    fn watch_targets(&self, params: &Value) -> Result<Vec<Value>, Self::Error>;
+}
+pub trait Effector {
+    type Error;
+    fn describe(&self) -> Result<Description, Self::Error>;
+    fn inspect(&self, req: &InspectRequest) -> Result<InspectResponse, Self::Error>;
+    fn apply(
+        &self,
+        req: &InspectRequest,
+        attempt_id: &str,
+        checkpoint: &mut dyn FnMut(Value) -> Result<(), Self::Error>,
+    ) -> Result<ApplyResponse, Self::Error>;
+    fn cleanup(&self, params: &Value, receipt: &Value) -> Result<ApplyResponse, Self::Error>;
+}
+pub fn schema() -> Value {
+    serde_json::json!({"typed_value":schemars::schema_for!(TypedValue),"describe":schemars::schema_for!(Description),"read_response":schemars::schema_for!(Batch<Observation>),"apply_batch_response":schemars::schema_for!(Batch<WriteResult>),"inspect_request":schemars::schema_for!(InspectRequest),"inspect_response":schemars::schema_for!(InspectResponse),"apply_response":schemars::schema_for!(ApplyResponse)})
+}

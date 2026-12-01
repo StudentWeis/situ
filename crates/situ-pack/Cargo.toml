@@ -1,0 +1,19 @@
+[package]
+name = "situ-pack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+fs2 = "0.4"
+git2 = { version = "0.21", default-features = false, features = ["https"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+toml = "0.8"
+
+[lints]
+workspace = true

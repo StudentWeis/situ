@@ -1,0 +1,113 @@
+---@meta
+---@class situ.Dispatch
+---@field attempt_id string
+---@field receipt any
+---@class situ.InspectRequest<P>
+---@field params P
+---@field watch_resolved string[]
+---@field input_hash string
+---@field last_input_hash string?
+---@field input_changed boolean
+---@field in_progress boolean
+---@field attempt_hash string?
+---@field pending_dispatches situ.Dispatch[]
+---@field home string
+---@field isolated_home boolean
+---@class situ.ApplyRequest<P>: situ.InspectRequest<P>
+---@field attempt_id string
+---@class situ.Warning
+---@field code string
+---@field message string
+---@field origin table?
+---@class situ.InspectResponse
+---@field status 'ok'|'pending'|'activating'|'skipped'|'blocked'
+---@field previous_attempt 'unknown'|'not_committed'|'settled'|'in_flight'|nil
+---@field warnings situ.Warning[]?
+---@field reason string?
+---@class situ.ApplyResponse
+---@field committed boolean
+---@field settled boolean?
+---@field receipt any
+---@field warnings situ.Warning[]?
+---@class situ.CommandOptions
+---@field cwd string?
+---@field env table<string,string>?
+---@field timeout integer? Timeout in milliseconds (1..300000).
+---@field stdin string?
+---@field elevate boolean?
+---@class situ.Output
+---@field code integer?
+---@field signal integer?
+---@field stdout string
+---@field stderr string
+---@class situ.Claim
+---@field kind 'tree'|'file'|'link'|'service'|'key'
+---@field param string
+---@class situ.Effector
+---@field params_schema table
+---@field claims situ.Claim[]
+---@field summary string?
+---@field unknown_recovery 'block'|'dedup_op_id'|'overlap_safe'|nil
+---@field inspect fun(req:situ.InspectRequest):situ.InspectResponse
+---@field apply fun(req:situ.ApplyRequest):situ.ApplyResponse
+---@field cleanup fun(req:table):situ.ApplyResponse
+---@class situ.Store
+---@field params_schema table
+---@field claims situ.Claim[]
+---@field capabilities table
+---@field read_batch fun(req:table):table
+---@field apply_batch fun(req:table):table
+---@field watch_targets fun(req:table):table[]
+---@class situ.FileInfo
+---@field type 'link'|'directory'|'file'|'other'
+---@field size integer
+---@class situ.FS
+---@field joinpath fun(...:string):string
+---@field normalize fun(path:string):string
+---@field dirname fun(path:string):string?
+---@field basename fun(path:string):string?
+---@field parents fun(path:string):string[]
+---@field glob fun(root:string,pattern:string):string[]
+---@field find fun(root:string,name:string):string?
+---@field dir fun(root:string):string[]
+---@field stat fun(path:string):situ.FileInfo?
+---@field lstat fun(path:string):situ.FileInfo?
+---@field readlink fun(path:string):string
+---@field exists fun(path:string):boolean
+---@field read fun(path:string):string
+---@field which fun(name:string):string?
+---@field write_atomic fun(path:string,data:string)?
+---@field symlink fun(source:string,target:string)?
+---@field mkdir fun(path:string)?
+---@field rm fun(path:string)?
+---@field mkdtemp fun(parent:string):string
+---@field rename fun(old:string,new:string)?
+---@class situ.Codec
+---@field encode fun(value:any):string
+---@field decode fun(text:string):any
+---@class situ.Library
+---@field fs situ.FS
+---@field state {checkpoint:fun(receipt:any)}?
+---@field hash {blake3:fun(data:string):string,sha256:fun(data:string):string,tree_digest:fun(path:string):string}
+---@field json situ.Codec
+---@field ini situ.Codec
+---@field toml situ.Codec
+---@field os {sysname:string,arch:string,env:table<string,string>}
+---@field typed fun(kind:string,value:any):table
+---@field empty_array fun():table
+---@field empty_dict fun():table
+---@field types table
+---@field health table
+---@field store fun(def:situ.Store):situ.Store
+---@field effector fun(def:situ.Effector):situ.Effector
+---@type situ.Library
+situ = {}
+---@param argv string[]
+---@param opts situ.CommandOptions?
+---@return situ.Output
+function situ.system(argv, opts) end
+---@param shim string
+---@param args string[]
+---@param opts situ.CommandOptions?
+---@return situ.Output
+function situ.system_cmd_shim(shim, args, opts) end

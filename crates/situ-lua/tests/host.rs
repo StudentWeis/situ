@@ -1,0 +1,173 @@
+use anyhow::Result;
+use serde_json::{Value, json};
+use situ_lua::{Claim, ClaimKind, Context, Method, RuntimePath};
+use situ_pack::{Cache, Lockfile, tree_digest};
+use std::{fs, path::Path};
+
+fn load(repo: &Path) -> Result<RuntimePath> {
+    RuntimePath::load(
+        repo,
+        Some(&tree_digest(&repo.join("lua"))?),
+        &Cache::new(&repo.join("unused")),
+        &Lockfile::default(),
+        &Default::default(),
+    )
+}
+#[test]
+fn snapshot_scope_phase_and_durable_checkpoint() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path();
+    let module = repo.join("lua/demo");
+    fs::create_dir_all(&module)?;
+    fs::write(module.join("util.lua"), "return {version=54}")?;
+    fs::write(
+        module.join("init.lua"),
+        r#"
+        local util = require("demo.util")
+        return {config=situ.effector({
+          summary="fixture", claims={{kind="file",param="target"}}, params_schema={type="object"},
+          inspect=function(req)
+            assert(not io and not os and not debug and not package and not loadfile and not dofile)
+            assert(not situ.fs.write_atomic and not situ.state)
+            return {version=util.version,status="pending",empty=situ.empty_array(),tag=situ.typed("int",54)}
+          end,
+          apply=function(req)
+            situ.fs.write_atomic(req.path,"ready")
+            situ.state.checkpoint({step="published"})
+            return {committed=true, settled=true,receipt={content=situ.fs.read(req.path)}}
+          end
+        })}
+    "#,
+    )?;
+    let host = load(repo)?;
+    let digest = tree_digest(&repo.join("lua"))?;
+    fs::write(module.join("util.lua"), "return {version=55}")?;
+    assert!(
+        RuntimePath::load(
+            repo,
+            Some(&digest),
+            &Cache::new(repo),
+            &Lockfile::default(),
+            &Default::default()
+        )
+        .is_err()
+    );
+    let target = repo.join("target");
+    let ctx = Context {
+        isolated_roots: Some(vec![repo.into()]),
+        claims: vec![Claim::resolve(
+            ClaimKind::File,
+            &target,
+            Some(&[repo.into()]),
+        )?],
+        ..Default::default()
+    };
+    let probe = host.call("demo.config", Method::Inspect, &Value::Null, &ctx, None)?;
+    assert_eq!(
+        probe,
+        json!({"status":"pending","version":54,"empty":[],"tag":{"type":"int","value":54}})
+    );
+    let desc = host.call("demo.config", Method::Describe, &Value::Null, &ctx, None)?;
+    assert_eq!(desc["claims"], json!([{"kind":"file","param":"target"}]));
+    assert!(desc.get("apply").is_none());
+    let mut saved = None;
+    let mut cb = |r| {
+        saved = Some(r);
+        Ok(())
+    };
+    let output = host.call(
+        "demo.config",
+        Method::Apply,
+        &json!({"path":target}),
+        &ctx,
+        Some(&mut cb),
+    )?;
+    assert_eq!(output["receipt"]["content"], "ready");
+    assert_eq!(fs::read(target)?, b"ready");
+    assert_eq!(saved, Some(json!({"step":"published"})));
+    let other = repo.join("not-claimed");
+    assert!(
+        host.call(
+            "demo.config",
+            Method::Apply,
+            &json!({"path":other}),
+            &ctx,
+            None
+        )
+        .is_err()
+    );
+    assert!(!other.exists());
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn authorized_health_check_passes_stdin_through_supervised_process() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path();
+    let module = repo.join("lua/io_check");
+    fs::create_dir_all(&module)?;
+    fs::write(module.join("init.lua"), "return {}")?;
+    fs::write(
+        module.join("health.lua"),
+        r#"return function(req)
+        local out=situ.system({"/bin/cat"},{stdin=situ.json.encode({tool="fixture"}),timeout=10000})
+        assert(out.code==0)
+        return situ.health.ok(situ.json.decode(out.stdout).tool)
+    end"#,
+    )?;
+    let host = load(repo)?;
+    let value = host.call(
+        "io_check",
+        Method::Health,
+        &Value::Null,
+        &Context {
+            runner: Some(&situ_lua::NativeRunner),
+            ..Default::default()
+        },
+        None,
+    )?;
+    assert_eq!(value, json!({"level":"ok","message":"fixture"}));
+    Ok(())
+}
+#[test]
+fn isolated_probe_does_not_dispatch_even_with_an_authorized_runner() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path();
+    let module = repo.join("lua/tool");
+    fs::create_dir_all(&module)?;
+    fs::write(
+        module.join("init.lua"),
+        r#"return {inspect=function() return situ.system({"unused"}) end}"#,
+    )?;
+    let ctx = Context {
+        isolated_roots: Some(vec![repo.into()]),
+        runner: Some(&situ_lua::NativeRunner),
+        ..Default::default()
+    };
+    let err = load(repo)?
+        .call("tool", Method::Inspect, &Value::Null, &ctx, None)
+        .unwrap_err();
+    assert!(err.to_string().contains("E_ISOLATED_EXEC"));
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn isolated_tree_claim_does_not_enter_a_linked_directory() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let target = tmp.path().join("target");
+    fs::create_dir(&home)?;
+    fs::create_dir(&target)?;
+    let link = home.join("dir");
+    std::os::unix::fs::symlink(&target, &link)?;
+    assert!(Claim::resolve(ClaimKind::Tree, &link, Some(std::slice::from_ref(&home))).is_err());
+    assert_eq!(
+        Claim::resolve(ClaimKind::Tree, &link, None)?.path(),
+        target.canonicalize()?
+    );
+    assert_eq!(
+        Claim::resolve(ClaimKind::Link, &link, Some(std::slice::from_ref(&home)))?.path(),
+        home.canonicalize()?.join("dir")
+    );
+    Ok(())
+}
