@@ -154,11 +154,24 @@ fn listener(pname: &[u16], t: &File) -> io::Result<File> {
     })
 }
 fn connected(pipe: &File, worker: &File) -> io::Result<()> {
+    wait_for_connection(pipe, worker).map_err(crate::at("worker_connect"))?;
+    verify_client_pid(pipe, worker).map_err(crate::at("worker_identity"))
+}
+fn verify_client_pid(pipe: &File, worker: &File) -> io::Result<()> {
     let handle = worker.as_raw_handle();
     let pid = unsafe { GetProcessId(handle) };
     if pid == 0 {
         return Err(denied());
     }
+    let mut peer = 0;
+    ok(unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut peer) })?;
+    if peer != pid {
+        return Err(denied());
+    }
+    alive(handle)
+}
+fn wait_for_connection(pipe: &File, worker: &File) -> io::Result<()> {
+    let handle = worker.as_raw_handle();
     let end = Instant::now() + Duration::from_secs(120);
     loop {
         alive(handle)?;
@@ -176,12 +189,7 @@ fn connected(pipe: &File, worker: &File) -> io::Result<()> {
             _ => return Err(io::Error::last_os_error()),
         }
     }
-    let mut peer = 0;
-    ok(unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut peer) })?;
-    if peer != pid {
-        return Err(denied());
-    }
-    alive(handle)
+    Ok(())
 }
 fn connect(pname: &[u16], pid: u32) -> io::Result<File> {
     // Never allow the lower-integrity pipe server to impersonate this worker.
@@ -253,22 +261,22 @@ pub(super) struct Client {
 impl Client {
     pub(super) fn authorize(ops: Vec<Operation>) -> io::Result<Self> {
         let proc = unsafe { GetCurrentProcess() };
-        let t = token(proc)?;
-        if elevated(&t)? {
-            return Err(denied());
+        let t = token(proc).map_err(crate::at("caller_token"))?;
+        if elevated(&t).map_err(crate::at("caller_token"))? {
+            return Err(crate::at("caller_already_elevated")(denied()));
         }
         let mut random = [0; 64];
         getrandom::fill(&mut random).map_err(io::Error::other)?;
         let frame = plan::encode(&ops, random[..32].try_into().map_err(|_| denied())?)?;
         let id = blake3::hash(&random[32..]).to_hex();
         let pname = pipe_name(&id)?;
-        let installed = policy::Installation::open()?;
-        let pipe = listener(&pname, &t)?;
+        let installed = policy::Installation::open().map_err(crate::at("installation"))?;
+        let pipe = listener(&pname, &t).map_err(crate::at("pipe_listen"))?;
         let args = wide(&format!(
             "{} {} {} {}",
             id,
             std::process::id(),
-            created(proc)?,
+            created(proc).map_err(crate::at("caller_identity"))?,
             blake3::hash(&frame).to_hex()
         ));
         let verb = wide("runas");
@@ -283,17 +291,19 @@ impl Client {
             lpDirectory: cwd.as_ptr(),
             ..Default::default()
         };
-        ok(unsafe { ShellExecuteExW(&mut launch) })?;
-        let worker = owned(launch.hProcess)?;
+        ok(unsafe { ShellExecuteExW(&mut launch) }).map_err(crate::at("uac_launch"))?;
+        let worker = owned(launch.hProcess).map_err(crate::at("worker_handle"))?;
         connected(&pipe, &worker)?;
-        installed.verify_image(worker.as_raw_handle())?;
+        installed
+            .verify_image(worker.as_raw_handle())
+            .map_err(crate::at("worker_image"))?;
         let mut ch = Channel {
             pipe,
             worker,
             end: Instant::now() + Duration::from_secs(300),
         };
-        plan::send(&mut ch, &frame)?;
-        plan::expect(&mut ch, b'R')?;
+        plan::send(&mut ch, &frame).map_err(crate::at("plan_send"))?;
+        plan::expect(&mut ch, b'R').map_err(crate::at("plan_ack"))?;
         Ok(Self {
             channel: Some(ch),
             left: ops.len(),

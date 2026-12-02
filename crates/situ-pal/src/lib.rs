@@ -198,7 +198,12 @@ pub fn file_identity(path: &Path) -> io::Result<((u64, u128), u64)> {
             return Err(io::Error::other("E_TARGET_TYPE"));
         }
         let a = file_id::get_high_res_file_id(path)?;
-        let file = fs::File::open(path)?;
+        // Link counts are metadata. Do not request read access to private file contents.
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
         let links = winapi_util::file::information(&file)?.number_of_links();
         if a != file_id::get_high_res_file_id(path)? {
             return Err(io::Error::other("E_TARGET_CHANGED"));

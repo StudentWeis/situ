@@ -1288,8 +1288,16 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             super::event("authenticating", json!({}));
         }
         Some(
-            situ_elevation::Session::authorize(privileged, env.isolated)
-                .map_err(|_| err("E_ELEVATION_DENIED", &env.repo))?,
+            situ_elevation::Session::authorize(privileged, env.isolated).map_err(|cause| {
+                if cli.json_events {
+                    let (stage, os_error) = situ_elevation::authorization_failure(&cause);
+                    super::event(
+                        "authorization_failed",
+                        json!({ "stage": stage, "os_error": os_error }),
+                    );
+                }
+                err("E_ELEVATION_DENIED", &env.repo)
+            })?,
         )
     };
     for row in inspections {

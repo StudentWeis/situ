@@ -218,6 +218,12 @@ pub(super) fn physical_claims(
                 paths.insert(g.lock.clone());
             }
         }
+        // Alias detection compares distinct claimed paths. With no pair to
+        // compare, don't require an unprivileged identity handle just to plan
+        // a private file operation. The publisher still checks its link count.
+        if paths.len() < 2 {
+            return Ok(());
+        }
         for p in paths {
             if metadata(&p)?.is_some_and(|m| m.is_file())
                 && seen

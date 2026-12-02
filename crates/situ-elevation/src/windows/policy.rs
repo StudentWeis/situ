@@ -248,15 +248,7 @@ pub(super) struct Managed {
 impl Managed {
     pub(super) fn open(inst: &Installation) -> io::Result<Self> {
         let dir = format!(r"{}\managed", inst.root);
-        // Share denial applies to other opens requesting FILE_LIST_DIRECTORY.
-        // No lock file is created, even during an inspect-only session.
-        let lock = open(
-            &dir,
-            READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
-            0,
-            OPEN_EXISTING,
-            None,
-        )?;
+        let lock = lock_directory(&dir)?;
         if info(&lock)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
             return Err(denied());
         }
@@ -368,6 +360,48 @@ impl Managed {
         Ok(state)
     }
 }
+// Renaming a staged child requires write sharing on its parent. Workers all
+// request FILE_LIST_DIRECTORY (read access), which this share mode excludes.
+// Delete sharing stays disabled so the directory itself remains pinned.
+fn lock_directory(dir: &str) -> io::Result<File> {
+    open(
+        dir,
+        READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY,
+        FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+        None,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn locked_directory_allows_child_rename_but_not_a_second_worker() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("situ-lock-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let result = (|| {
+        let lock = lock_directory(dir.to_str().ok_or_else(denied)?)?;
+        let name = path(&lock)?;
+        assert_eq!(
+            lock_directory(&name).unwrap_err().raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION as i32)
+        );
+        let temp = format!(r"{name}\staged");
+        let target = format!(r"{name}\published");
+        std::fs::write(&temp, b"test")?;
+        ok(unsafe {
+            MoveFileExW(
+                wide(&temp).as_ptr(),
+                wide(&target).as_ptr(),
+                MOVEFILE_WRITE_THROUGH,
+            )
+        })?;
+        assert_eq!(std::fs::read(&target)?, b"test");
+        Ok(())
+    })();
+    std::fs::remove_dir_all(dir)?;
+    result
+}
+
 fn file_id(f: &File) -> io::Result<(u64, [u8; 16])> {
     let mut id = FILE_ID_INFO::default();
     ok(unsafe {

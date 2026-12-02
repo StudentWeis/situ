@@ -63,6 +63,29 @@ pub struct Session {
     never: std::convert::Infallible,
 }
 
+// Only stage identifiers and numeric system errors cross the diagnostic boundary.
+#[derive(Debug)]
+struct AuthStage(&'static str, Option<i32>);
+
+impl std::fmt::Display for AuthStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for AuthStage {}
+
+#[cfg(windows)]
+fn at(stage: &'static str) -> impl FnOnce(io::Error) -> io::Error {
+    move |e| io::Error::new(e.kind(), AuthStage(stage, e.raw_os_error()))
+}
+
+/// Safe fields for an authorization failure event; never includes plan or IPC data.
+pub fn authorization_failure(e: &io::Error) -> (&'static str, Option<i32>) {
+    e.get_ref()
+        .and_then(|cause| cause.downcast_ref::<AuthStage>())
+        .map_or(("authorize", e.raw_os_error()), |s| (s.0, s.1))
+}
+
 fn denied() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
