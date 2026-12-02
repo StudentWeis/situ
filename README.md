@@ -50,4 +50,6 @@ The target should contain `Hello from situ`. To see how situ handles a local edi
 
 ## Development
 
+For repository file checks, install hk 2.15 or later and uv, then run `hk install` from this checkout. Use `hk check --all` to check without editing. If the pre-commit hook fixes a file, review and stage the change before retrying.
+
 Run `make check` for formatting, Clippy, and documentation checks; run `make test` for the workspace tests. The [CI workflow](.github/workflows/ci.yml) also lists the Cargo commands for environments without Make. Run the [platform acceptance tests](validation/platform/) in disposable environments when testing the registry, services, or privilege elevation.
