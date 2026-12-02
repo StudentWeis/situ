@@ -1,0 +1,37 @@
+name: macOS native acceptance
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/macos-acceptance.yml'
+      - 'validation/platform/accept.py'
+      - 'validation/platform/macos-service.py'
+
+permissions:
+  contents: read
+
+jobs:
+  native-user:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Check disposable guest and user identity
+        run: |
+          sw_vers
+          uname -m
+          test "$(sysctl -n kern.hv_vmm_present)" = 1
+          test "$(id -u)" != 0
+      - name: Build and test release binaries with native UserDefaults
+        run: |
+          rustup show active-toolchain
+          rustc_bin=$(rustup which rustc)
+          export PATH="${rustc_bin%/*}:$PATH"
+          python3 validation/platform/accept.py "$RUNNER_TEMP/situ-release" --disposable-native
+      - name: Verify launchd registration and withdrawal in the GUI domain
+        run: |
+          launchctl print "gui/$(id -u)" >/dev/null || { echo 'No GUI login domain on this runner' >&2; exit 1; }
+          python3 validation/platform/macos-service.py "$RUNNER_TEMP/situ-release/situ" --disposable-vm
