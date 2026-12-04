@@ -30,7 +30,7 @@ jobs:
             cli_bin: situ
             worker_bin: situ-elevation-worker
           - target: x86_64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
             cli_bin: situ
             worker_bin: situ-elevation-worker
           - target: x86_64-unknown-linux-gnu
@@ -79,6 +79,18 @@ jobs:
             sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends pkg-config libssl-dev zlib1g-dev
           fi
 
+      - name: Configure static OpenSSL on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          openssl_dir="$(brew --prefix openssl@3 2>/dev/null || brew --prefix openssl 2>/dev/null || true)"
+          if [[ -z "$openssl_dir" || ! -f "$openssl_dir/lib/libssl.a" ]]; then
+            brew install openssl@3
+            openssl_dir="$(brew --prefix openssl@3)"
+          fi
+          printf 'OPENSSL_STATIC=1\nOPENSSL_DIR=%s\n' "$openssl_dir" >> "$GITHUB_ENV"
+
       - name: Install pinned toolchain and target
         shell: bash
         run: |
@@ -88,6 +100,20 @@ jobs:
 
       - name: Build release binaries
         run: cargo build --release --locked --workspace --bins --target ${{ matrix.target }}
+
+      - name: Verify macOS binaries have no Homebrew dynamic library dependencies
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in "${{ matrix.cli_bin }}" "${{ matrix.worker_bin }}"; do
+            path="target/${{ matrix.target }}/release/${bin}"
+            otool -L "$path"
+            if otool -L "$path" | grep -E '(/opt/homebrew|/usr/local)/'; then
+              echo "Unexpected non-system dylib dependency in $path" >&2
+              exit 1
+            fi
+          done
 
       - name: Stage binaries
         shell: bash
