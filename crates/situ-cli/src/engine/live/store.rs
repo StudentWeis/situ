@@ -194,6 +194,150 @@ fn decide(j: &Job, s: &State, r: &Read, prefer_repo: bool) -> (&'static str, Val
     };
     (decision, evidence)
 }
+pub(super) fn machine(j: &Job, e: &Env) -> bool {
+    cfg!(windows)
+        && !e.isolated
+        && j.plugin == "win-reg"
+        && j.params["path"] == r"HKLM\SOFTWARE\SituManagedData"
+}
+
+pub(super) fn inspect_machine(j: &mut Job, l: &Ledger) -> R<()> {
+    let (name, desired) = payload(j);
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        || (!desired.is_null()
+            && (desired["type"] != "reg_dword"
+                || desired["value"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .is_none()
+                || desired.as_object().is_none_or(|o| o.len() != 2)))
+        || j.declaration["on_remove"] == "prune"
+    {
+        return Err(err("E_STORE_CAPABILITIES", &j.dir));
+    }
+    let state = l.live.stores.get(&j.id).cloned().unwrap_or_default();
+    j.evidence = json!({"needs_elevation_read":true,"base":state.base,"desired":hash(desired),"intent_digest":state.intent_digest()});
+    j.decision = if state.unresolved() {
+        if state
+            .confirmed
+            .as_ref()
+            .is_some_and(|(d, _)| Some(d) == state.intent_digest().as_ref())
+        {
+            "resolve_machine"
+        } else {
+            "E_STORE_OUTCOME_UNKNOWN"
+        }
+    } else {
+        "check_machine"
+    };
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn machine_operation(
+    j: &Job,
+    l: &mut Ledger,
+) -> R<([u8; 32], situ_elevation::Operation)> {
+    let (name, desired) = payload(j);
+    let id = *blake3::Hash::from_hex(next_id(l, &j.id)?)
+        .map_err(|_| err("E_LEDGER", &j.dir))?
+        .as_bytes();
+    let absent = hash(&Value::Null);
+    let base = l
+        .live
+        .stores
+        .get(&j.id)
+        .and_then(|s| s.base.as_deref())
+        .unwrap_or(&absent);
+    let expected = *blake3::Hash::from_hex(base)
+        .map_err(|_| err("E_LEDGER", &j.dir))?
+        .as_bytes();
+    let desired = if desired.is_null() {
+        None
+    } else {
+        Some(
+            desired["value"]
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| err("E_STORE_TYPE", &j.dir))?,
+        )
+    };
+    Ok((
+        id,
+        situ_elevation::Operation::MachineDword {
+            name: name.into(),
+            op_id: id,
+            expected,
+            desired,
+        },
+    ))
+}
+
+#[cfg(windows)]
+pub(super) fn commit_machine(
+    j: &Job,
+    h: &Host<'_>,
+    l: &mut Ledger,
+    id: Option<&[u8; 32]>,
+    worker: Option<&mut situ_elevation::Session>,
+) -> R<()> {
+    let mut s = l.live.stores.get(&j.id).cloned().unwrap_or_default();
+    if j.decision == "resolve_machine" {
+        let digest = s.intent_digest();
+        let (d, committed) = s
+            .confirmed
+            .take()
+            .ok_or_else(|| err("E_STORE_OUTCOME_UNKNOWN", &j.dir))?;
+        if Some(d) != digest {
+            return Err(err("E_INTENT_CHANGED", &j.dir));
+        }
+        let i = s
+            .intent
+            .take()
+            .ok_or_else(|| err("E_INTENT_CHANGED", &j.dir))?;
+        if committed {
+            s.base = Some(i.desired);
+            s.pending_activation = false;
+        }
+        l.live.stores.insert(j.id.clone(), s);
+        h.save(l)?;
+        return Err(err("E_REPLAN", &j.dir));
+    }
+    if s.unresolved() || j.decision != "check_machine" {
+        return Err(err("E_STORE_OUTCOME_UNKNOWN", &j.dir));
+    }
+    let id = *id.ok_or_else(|| err("E_PLAN_CHANGED", &j.dir))?;
+    let worker = worker.ok_or_else(|| err("E_ELEVATION_REQUIRED", &j.dir))?;
+    let goal = hash(payload(j).1);
+    s.intent = Some(Intent {
+        op_id: blake3::Hash::from_bytes(id).to_hex().to_string(),
+        expected: s.base.clone(),
+        desired: goal.clone(),
+        action_digest: j.action_digest.clone(),
+        auth_digest: j.auth_digest.clone(),
+        binding: Some(Binding {
+            address_digest: address(j),
+            claims_digest: hash(&json!(j.claims)),
+            meta: removal::Meta::capture(j),
+        }),
+    });
+    l.live.stores.insert(j.id.clone(), s.clone());
+    h.save(l)?;
+    if !matches!(worker.apply_next(),Ok(situ_elevation::FileState::MachineIntent {op_id,verified:true}) if op_id==id)
+    {
+        return Err(err("E_STORE_OUTCOME_UNKNOWN", &j.dir));
+    }
+    s.intent = None;
+    s.base = Some(goal);
+    s.pending_activation = false;
+    l.live.stores.insert(j.id.clone(), s);
+    h.save(l)
+}
+
 pub(super) fn inspect(j: &mut Job, h: &Host<'_>, l: &Ledger) -> R<()> {
     let s = l.live.stores.get(&j.id).cloned().unwrap_or_default();
     let r = read(j, h, &s).map_err(|e| {

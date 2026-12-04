@@ -34,10 +34,20 @@ mod backend;
 mod darwin;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod plan;
+#[cfg(windows)]
+pub mod registry;
 
 /// A single flat data target. Create requires absence; replace requires a
 /// private regular file with the exact approved digest. Neither follows links.
 pub enum Operation {
+    /// One typed edit of the fixed machine data key, never an arbitrary registry path.
+    #[cfg(windows)]
+    MachineDword {
+        name: String,
+        op_id: [u8; 32],
+        expected: [u8; 32],
+        desired: Option<u32>,
+    },
     /// Change only the approved fields in an existing private document.
     PatchPrivateFields {
         path: PathBuf,
@@ -103,8 +113,16 @@ pub enum JsonChange {
 /// Only private, single-link regular files are attested (Unix: root, 0600).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileState {
+    #[cfg(windows)]
+    MachineIntent {
+        op_id: [u8; 32],
+        verified: bool,
+    },
     Absent,
-    PrivateFile { len: u64, blake3: [u8; 32] },
+    PrivateFile {
+        len: u64,
+        blake3: [u8; 32],
+    },
 }
 
 /// Owns one worker. This handle cannot be cloned or extended after consent.

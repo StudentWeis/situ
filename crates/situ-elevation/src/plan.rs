@@ -19,6 +19,8 @@ pub(super) struct Entry<'a> {
 enum Intent<'a> {
     Inspect,
     Document(Document),
+    #[cfg(windows)]
+    Machine([u8; 32], [u8; 32], Option<u32>),
     Create(&'a [u8]),
     Replace([u8; 32], &'a [u8]),
 }
@@ -73,7 +75,17 @@ pub(super) fn encode(ops: &[Operation], nonce: [u8; 32]) -> io::Result<Vec<u8>> 
     frame.extend_from_slice(&nonce);
     for op in ops {
         let payload;
-        let (path, tag, bytes) = match op {
+        let (name, tag, bytes) = match op {
+            #[cfg(windows)]
+            Operation::MachineDword {
+                name,
+                op_id,
+                expected,
+                desired,
+            } => {
+                payload = serde_json::to_vec(&(op_id, expected, desired)).map_err(|_| denied())?;
+                (name.as_str(), b'M', payload.as_slice())
+            }
             Operation::PatchPrivateFields {
                 path,
                 format,
@@ -81,7 +93,7 @@ pub(super) fn encode(ops: &[Operation], nonce: [u8; 32]) -> io::Result<Vec<u8>> 
             } => {
                 payload = serde_json::to_vec(fields).map_err(|_| denied())?;
                 (
-                    path,
+                    basename(path)?,
                     match format {
                         super::FieldFormat::Json => b'J',
                         super::FieldFormat::Jsonc => b'K',
@@ -92,13 +104,19 @@ pub(super) fn encode(ops: &[Operation], nonce: [u8; 32]) -> io::Result<Vec<u8>> 
             }
             Operation::PatchPrivateBlocks { path, blocks } => {
                 payload = serde_json::to_vec(blocks).map_err(|_| denied())?;
-                (path, b'B', payload.as_slice())
+                (basename(path)?, b'B', payload.as_slice())
             }
-            Operation::CreatePrivateFile { path, bytes } => (path, b'C', bytes.as_slice()),
-            Operation::ReplacePrivateFile { path, bytes, .. } => (path, b'R', bytes.as_slice()),
-            Operation::InspectPrivateFile { path } => (path, b'I', &[][..]),
+            Operation::CreatePrivateFile { path, bytes } => {
+                (basename(path)?, b'C', bytes.as_slice())
+            }
+            Operation::ReplacePrivateFile { path, bytes, .. } => {
+                (basename(path)?, b'R', bytes.as_slice())
+            }
+            Operation::InspectPrivateFile { path } => (basename(path)?, b'I', &[][..]),
         };
-        let name = basename(path)?;
+        if !valid(name) {
+            return Err(denied());
+        }
         if bytes.len() > MAX_FRAME - frame.len()
             || frame.len() + bytes.len() + 6 + name.len() + usize::from(tag == b'R') * 32
                 > MAX_FRAME
@@ -132,6 +150,8 @@ pub(super) fn decode(frame: &[u8]) -> io::Result<Vec<Entry<'_>>> {
     take(&mut s, 32)?;
     let mut entries = Vec::new();
     let mut names = HashSet::new();
+    #[cfg(windows)]
+    let mut ids = HashSet::new();
     while !s.is_empty() {
         if entries.len() == MAX_FILES {
             return Err(denied());
@@ -139,7 +159,7 @@ pub(super) fn decode(frame: &[u8]) -> io::Result<Vec<Entry<'_>>> {
         let tag = take(&mut s, 1)?[0];
         let n = take(&mut s, 1)?[0];
         let name = std::str::from_utf8(take(&mut s, usize::from(n))?).map_err(|_| denied())?;
-        if !valid(name) || !names.insert(name.to_ascii_lowercase()) {
+        if !valid(name) || !names.insert((tag == b'M', name.to_ascii_lowercase())) {
             return Err(denied());
         }
         let expected = if tag == b'R' {
@@ -150,6 +170,15 @@ pub(super) fn decode(frame: &[u8]) -> io::Result<Vec<Entry<'_>>> {
         let n = u32::from_be_bytes(take(&mut s, 4)?.try_into().map_err(|_| denied())?);
         let bytes = take(&mut s, n as usize)?;
         let intent = match (tag, expected) {
+            #[cfg(windows)]
+            (b'M', None) if bytes.len() <= 320 => {
+                let (id, before, after): ([u8; 32], [u8; 32], Option<u32>) =
+                    serde_json::from_slice(bytes).map_err(|_| denied())?;
+                if !ids.insert(id) {
+                    return Err(denied());
+                }
+                Intent::Machine(id, before, after)
+            }
             (b'R', Some(hash)) => Intent::Replace(hash, bytes),
             (b'J' | b'K' | b'T', None) if bytes.len() <= 65536 => {
                 let fields: Vec<super::JsonField> =
@@ -202,6 +231,8 @@ pub(super) fn decode(frame: &[u8]) -> io::Result<Vec<Entry<'_>>> {
 impl<'a> Entry<'a> {
     pub fn bytes(&self) -> Option<&'a [u8]> {
         match self.intent {
+            #[cfg(windows)]
+            Intent::Machine(..) => None,
             Intent::Inspect | Intent::Document(_) => None,
             Intent::Create(bytes) | Intent::Replace(_, bytes) => Some(bytes),
         }
@@ -380,8 +411,28 @@ pub(super) fn serve_files(
     inspect: impl Fn(&str) -> io::Result<Observation>,
     publish: impl Fn(&Entry<'_>, &[u8], Option<std::fs::File>) -> io::Result<FileState>,
 ) -> io::Result<()> {
+    #[cfg(windows)]
+    let edits = entries
+        .iter()
+        .filter_map(|e| match e.intent {
+            Intent::Machine(_, before, after) => Some(crate::registry::DwordEdit::from_digest(
+                e.name, before, after,
+            )),
+            _ => None,
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    #[cfg(windows)]
+    let key = (!edits.is_empty())
+        .then(crate::registry::open_machine_data)
+        .transpose()?;
+    #[cfg(windows)]
+    let mut batch = key.as_ref().map(|k| k.prepare(edits)).transpose()?;
     let mut pins = std::collections::HashMap::new();
     for e in entries {
+        #[cfg(windows)]
+        if matches!(e.intent, Intent::Machine(..)) {
+            continue;
+        }
         let obs = inspect(e.name)?;
         e.check(obs.state())?;
         if let Intent::Document(ref fields) = e.intent {
@@ -395,6 +446,20 @@ pub(super) fn serve_files(
         }
     }
     serve(stream, entries, |e, advance| {
+        #[cfg(windows)]
+        if let Intent::Machine(op_id, ..) = e.intent {
+            if advance
+                && batch.as_mut().and_then(|b| b.dispatch_next())
+                    != Some(crate::registry::Outcome::Verified)
+            {
+                // A disconnected or unverified dispatch is never a committed receipt.
+                return Err(denied());
+            }
+            return Ok(FileState::MachineIntent {
+                op_id,
+                verified: advance,
+            });
+        }
         if advance && let Intent::Document(ref fields) = e.intent {
             let pin = pins.remove(e.name).ok_or_else(denied)?;
             let (old, bytes) = render(&pin, fields)?;
@@ -437,6 +502,15 @@ pub(super) fn state(stream: &mut impl Read) -> io::Result<FileState> {
     let mut tag = [0];
     stream.read_exact(&mut tag)?;
     match tag[0] {
+        #[cfg(windows)]
+        tag @ (b'P' | b'V') => {
+            let mut op_id = [0; 32];
+            stream.read_exact(&mut op_id)?;
+            Ok(FileState::MachineIntent {
+                op_id,
+                verified: tag == b'V',
+            })
+        }
         b'A' => Ok(FileState::Absent),
         b'F' => {
             let mut len = [0; 8];
@@ -468,6 +542,11 @@ pub(super) fn serve<S: Read + Write>(
                 _ => return Err(denied()),
             };
             match action(entry, advance)? {
+                #[cfg(windows)]
+                FileState::MachineIntent { op_id, verified } => {
+                    stream.write_all(if verified { b"V" } else { b"P" })?;
+                    stream.write_all(&op_id)?;
+                }
                 FileState::Absent => stream.write_all(b"A")?,
                 FileState::PrivateFile { len, blake3 } => {
                     stream.write_all(b"F")?;

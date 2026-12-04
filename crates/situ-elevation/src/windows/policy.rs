@@ -68,11 +68,48 @@ fn same_path(f: &File, want: &str) -> io::Result<()> {
 // approximated. Private files have one exact owner and protected DACL, so a
 // replacement never widens a preexisting object's grants.
 fn permissions(f: &File, policy: Policy) -> io::Result<()> {
+    object_permissions(f.as_raw_handle(), SE_FILE_OBJECT, policy)
+}
+
+pub(crate) fn registry_permissions(key: &winreg::RegKey, leaf: bool) -> io::Result<()> {
+    use windows_sys::Win32::System::Registry::RegQueryValueExW;
+    // The caller opens each component with REG_OPTION_OPEN_LINK. Reject even
+    // ordinary keys with the reserved link value; do not read its contents.
+    let rc = unsafe {
+        RegQueryValueExW(
+            key.raw_handle(),
+            wide("SymbolicLinkValue").as_ptr(),
+            null(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    };
+    if rc != ERROR_FILE_NOT_FOUND {
+        return Err(denied());
+    }
+    object_permissions(
+        key.raw_handle(),
+        SE_REGISTRY_KEY,
+        if leaf {
+            Policy::Private
+        } else {
+            Policy::Install
+        },
+    )
+}
+
+fn object_permissions(
+    handle: HANDLE,
+    object_type: SE_OBJECT_TYPE,
+    policy: Policy,
+) -> io::Result<()> {
+    use windows_sys::Win32::System::Registry::{KEY_ALL_ACCESS, KEY_READ};
     let (mut owner, mut acl, mut descriptor) = (null_mut(), null_mut(), null_mut());
     let err = unsafe {
         GetSecurityInfo(
-            f.as_raw_handle(),
-            SE_FILE_OBJECT,
+            handle,
+            object_type,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
             null_mut(),
@@ -114,7 +151,12 @@ fn permissions(f: &File, policy: Policy) -> io::Result<()> {
         let a = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
         let who = sid((&raw const a.SidStart).cast_mut().cast())?;
         if private {
-            if a.Mask != FILE_ALL_ACCESS || header.AceFlags != 0 {
+            let full = if object_type == SE_REGISTRY_KEY {
+                KEY_ALL_ACCESS
+            } else {
+                FILE_ALL_ACCESS
+            };
+            if a.Mask != full || header.AceFlags != 0 {
                 return Err(denied());
             }
             seen |= match who.as_str() {
@@ -123,9 +165,24 @@ fn permissions(f: &File, policy: Policy) -> io::Result<()> {
                 _ => return Err(denied()),
             };
         } else if !matches!(who.as_str(), BA | SY | TI) {
+            // The SOFTWARE key can contain this CREATOR OWNER inheritance template.
+            // Its current owner was checked above; the leaf must separately have
+            // a protected, non-inheriting DACL. This is not an ordinary user SID.
+            if object_type == SE_REGISTRY_KEY
+                && matches!(policy, Policy::Install)
+                && who == "S-1-3-0"
+                && u32::from(header.AceFlags) == CONTAINER_INHERIT_ACE
+                && a.Mask == KEY_ALL_ACCESS
+            {
+                continue;
+            }
             // Windows volume roots can allow users to create *other* top-level
             // directories. Our existing child is pinned and separately verified.
-            let mut allowed = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+            let mut allowed = if object_type == SE_REGISTRY_KEY {
+                KEY_READ
+            } else {
+                FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+            };
             if matches!(policy, Policy::Volume) {
                 allowed |= FILE_ADD_SUBDIRECTORY | FILE_ADD_FILE;
             }

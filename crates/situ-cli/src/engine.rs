@@ -1282,6 +1282,8 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         });
     }
     privileged.extend(groups.privileged()?);
+    #[cfg(windows)]
+    privileged.extend(live.machine_operations(&mut ledger)?);
     let mut worker = if privileged.is_empty() {
         None
     } else {
@@ -1478,7 +1480,15 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             &mut completed,
             worker.as_mut(),
         )?;
-        live.commit(&env, &root, &mut ledger, &mut completed, &groups)
+        live.commit(
+            &env,
+            &root,
+            &mut ledger,
+            &mut completed,
+            &groups,
+            #[cfg(windows)]
+            worker.as_mut(),
+        )
     })();
     let live_results = live.results();
     let mut items = live_results["items"]

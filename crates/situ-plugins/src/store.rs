@@ -172,6 +172,12 @@ pub(super) fn call(plugin: &str, m: &str, r: &V) -> Result<V> {
         return Ok(json!([{"kind":plugin,"path":loc}]));
     }
     ensure!(matches!(m, "read_batch" | "apply_batch"), "E_PLUGIN_METHOD");
+    // Native machine writes must be dispatched by the restricted worker.
+    // Never inherit permission to perform them from the caller's OS token.
+    ensure!(
+        iso || plugin != "win-reg" || m != "apply_batch" || !loc.starts_with("HKLM\\"),
+        "E_ELEVATION_REQUIRED"
+    );
     let items = r["items"].as_array().context("E_PLUGIN_PARAMS: items")?;
     let mut seen = HashSet::new();
     let mut ops = HashSet::new();

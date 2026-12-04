@@ -105,10 +105,11 @@ fn encode(v: &V) -> Result<RegValue<'static>> {
 }
 pub(super) fn access(loc: &str, key: &str, v: Option<&V>) -> Result<V> {
     let (h, k) = loc.split_once('\\').context("E_STORE_PATH")?;
-    let root = RegKey::predef(if h == "HKCU" {
-        HKEY_CURRENT_USER
-    } else {
-        HKEY_LOCAL_MACHINE
+    let root = RegKey::predef(match h {
+        "HKCU" => HKEY_CURRENT_USER,
+        "HKLM" if v.is_none() => HKEY_LOCAL_MACHINE,
+        "HKLM" => bail!("E_ELEVATION_REQUIRED"),
+        _ => bail!("E_STORE_PATH"),
     });
     match v {
         None => {
