@@ -207,19 +207,20 @@ fn block_preserves_bom_eol_and_prunes_only_its_lines() {
     let s = Site::new();
     let p = s.home.join("rc");
     fs::write(&p, "\u{feff}mine\r\n").unwrap();
-    fs::write(s.home.join("rc.lock"), "").unwrap();
     let unit = s.repo.join("u/unit.toml");
     let block = "[unit]\nname='u'\n[[resources]]\ntype='block'\ntarget='${home}/rc'\nmarker='aliases'\nsource='src'\non_remove='prune'\n";
-    fs::write(&unit, block).unwrap();
+    // Explicit lock_strategy still enforces the lock file when declared.
+    fs::write(
+        &unit,
+        format!("{block}lock_strategy={{file='${{home}}/missing.lock'}}\n"),
+    )
+    .unwrap();
     assert_eq!(
         s.run(&s.repo, &["apply"], 3)["code"],
         "E_SHARED_LOCK_REQUIRED"
     );
-    fs::write(
-        &unit,
-        format!("{block}lock_strategy={{file='${{home}}/rc.lock'}}\n"),
-    )
-    .unwrap();
+    // Omitting lock_strategy falls back to atomic replacement and identity checks.
+    fs::write(&unit, block).unwrap();
     s.run(&s.repo, &["apply"], 0);
     assert_eq!(
         fs::read_to_string(&p).unwrap(),
@@ -228,6 +229,51 @@ fn block_preserves_bom_eol_and_prunes_only_its_lines() {
     fs::write(&unit, "[unit]\nname='u'\n").unwrap();
     s.run(&s.repo, &["apply"], 0);
     assert_eq!(fs::read_to_string(&p).unwrap(), "\u{feff}mine\r\n");
+}
+#[test]
+fn nonexistent_home_supports_read_only_plan_and_status_without_creating_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    let home = root.join("missing home");
+    let state = home.join(".local/state");
+    fs::create_dir_all(repo.join("u")).unwrap();
+    fs::write(repo.join("u/src"), "hello\n").unwrap();
+    fs::write(repo.join("situ.toml"), "repo_id='demo'\n[units]\nu='u'\n").unwrap();
+    fs::write(
+        repo.join("u/unit.toml"),
+        "[unit]\nname='u'\n[[resources]]\ntype='link'\nsource='src'\ntarget='${xdg_config}/u/src'\n",
+    )
+    .unwrap();
+    let run = |args: &[&str], expected: i32| {
+        let out = Command::new(env!("CARGO_BIN_EXE_situ"))
+            .arg("--repo")
+            .arg(&repo)
+            .arg("--home")
+            .arg(&home)
+            .arg("--state-dir")
+            .arg(&state)
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let plan = run(&["plan"], 0);
+    assert!(!home.exists());
+    assert_eq!(plan["items"][0]["status"], "publish");
+    run(&["status"], 2);
+    assert!(!home.exists());
+    run(&["apply"], 0);
+    assert!(home.join(".config/u/src").is_symlink());
+    run(&["status"], 0);
 }
 #[test]
 fn pull_binds_all_drift_and_respects_linked_gitdir() {

@@ -119,11 +119,26 @@ fn copy_name(plugin: &str, loc: &str, key: &str) -> String {
         blake3::hash(address.to_string().as_bytes()).to_hex()
     )
 }
-fn copy_path(home: &Path, plugin: &str, loc: &str, key: &str) -> Result<PathBuf> {
-    ensure!(
-        home.is_absolute() && home.is_dir(),
-        "E_ISOLATED_WRITE_ESCAPE"
-    );
+fn copy_path(
+    home: &Path,
+    plugin: &str,
+    loc: &str,
+    key: &str,
+    create: bool,
+) -> Result<Option<PathBuf>> {
+    ensure!(home.is_absolute(), "E_ISOLATED_WRITE_ESCAPE");
+    match fs::symlink_metadata(home) {
+        Ok(m) if m.is_dir() => (),
+        Ok(_) => bail!("E_ISOLATED_WRITE_ESCAPE"),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if !create {
+                return Ok(None);
+            }
+            ensure!(situ_pal::entry(home)? == home, "E_ISOLATED_WRITE_ESCAPE");
+            fs::create_dir_all(home)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
     let root = home.canonicalize()?;
     let p = root.join(copy_name(plugin, loc, key));
     match fs::symlink_metadata(&p) {
@@ -140,7 +155,7 @@ fn copy_path(home: &Path, plugin: &str, loc: &str, key: &str) -> Result<PathBuf>
         Err(e) if e.kind() == ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
     };
-    Ok(p)
+    Ok(Some(p))
 }
 fn copy_read(p: &Path) -> Result<V> {
     match fs::read(p) {
@@ -207,12 +222,21 @@ pub(super) fn call(plugin: &str, m: &str, r: &V) -> Result<V> {
             continue;
         }
         let copy = if iso {
-            Some(copy_path(Path::new(field(r, "home")?), plugin, loc, k)?)
+            copy_path(
+                Path::new(field(r, "home")?),
+                plugin,
+                loc,
+                k,
+                m == "apply_batch",
+            )?
         } else {
             None
         };
-        let before = if let Some(p) = &copy {
-            copy_read(p)
+        let before = if iso {
+            match &copy {
+                Some(p) => copy_read(p),
+                None => Ok(json!({"value": null})),
+            }
         } else {
             native(plugin, loc, k, None).map(|v| json!({"value":v}))
         };

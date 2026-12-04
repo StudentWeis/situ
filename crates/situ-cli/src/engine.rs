@@ -220,7 +220,13 @@ impl Env {
                     .map(PathBuf::from)
             })
             .ok_or_else(|| err("E_HOME", &repo))?;
-        let home = disk(home.canonicalize(), &home)?;
+        let home = match metadata(&home)? {
+            Some(_) => disk(home.canonicalize(), &home)?,
+            None => disk(situ_pal::entry(&home), &home)?,
+        };
+        if metadata(&home)?.is_some_and(|m| !m.is_dir()) {
+            return Err(err("E_HOME", &home));
+        }
         let state = cli.state_dir.clone().unwrap_or_else(|| {
             if cli.home.is_none()
                 && let Some(p) = std::env::var_os(if cfg!(windows) {

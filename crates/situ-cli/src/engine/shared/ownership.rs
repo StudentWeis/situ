@@ -43,7 +43,7 @@ impl Groups {
         let mut issues = vec![];
         for (p, g) in &self.0 {
             for (k, op) in &g.atoms {
-                if op.withdrawn || only.is_some_and(|s| s != op.id) {
+                if op.withdrawn || op.action == "skipped" || only.is_some_and(|s| s != op.id) {
                     continue;
                 }
                 let (local, _, _) = op

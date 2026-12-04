@@ -215,7 +215,9 @@ pub(super) fn physical_claims(
             paths.extend(l.files.keys().cloned());
             for (p, g) in &l.shared {
                 paths.insert(p.clone());
-                paths.insert(g.lock.clone());
+                if let Some(lock) = &g.lock {
+                    paths.insert(lock.clone());
+                }
             }
         }
         // Alias detection compares distinct claimed paths. With fewer than two

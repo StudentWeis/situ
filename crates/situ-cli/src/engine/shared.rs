@@ -20,6 +20,8 @@ pub(super) struct Fragment {
     lock_strategy: Option<Lock>,
     direction: Option<Direction>,
     #[serde(default)]
+    if_missing: IfMissing,
+    #[serde(default)]
     when: Condition,
     on_remove: Option<OnRemove>,
     source: Option<String>,
@@ -54,6 +56,13 @@ enum FragmentKind {
     Block,
     Patch,
 }
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum IfMissing {
+    #[default]
+    Create,
+    Skip,
+}
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Lock {
@@ -73,7 +82,8 @@ pub(super) struct Owner {
 #[serde(deny_unknown_fields)]
 pub(super) struct Claims {
     format: Format,
-    pub(super) lock: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) lock: Option<PathBuf>,
     atoms: BTreeMap<String, Owner>,
 }
 #[derive(Serialize)]
@@ -84,6 +94,8 @@ struct Op {
     whole_object: bool,
     withdrawn: bool,
     created: bool,
+    #[serde(skip)]
+    if_missing: IfMissing,
     #[serde(skip)]
     origin: Option<Origin>,
     #[serde(skip)]
@@ -104,7 +116,8 @@ struct Op {
 #[derive(Serialize)]
 pub(super) struct Group {
     format: Format,
-    lock: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lock: Option<PathBuf>,
     atoms: BTreeMap<String, Op>,
 }
 #[derive(Default, Serialize)]
@@ -170,7 +183,7 @@ impl Fragment {
         if self
             .lock_strategy
             .as_ref()
-            .is_none_or(|l| l.file.is_empty())
+            .is_some_and(|l| l.file.is_empty())
         {
             return Some("E_SHARED_LOCK_REQUIRED");
         }
@@ -249,13 +262,16 @@ impl Fragment {
                 .get(p)
                 .is_some_and(|c| c.atoms.values().any(|a| a.unit == unit))
         })?;
-        let lock = env.path(
-            &self
-                .lock_strategy
-                .ok_or_else(|| err("E_SHARED_LOCK_REQUIRED", &p))?
-                .file,
-            dir,
-        )?;
+        let lock = self
+            .lock_strategy
+            .map(|l| {
+                if l.file.is_empty() {
+                    Err(err("E_SHARED_LOCK_REQUIRED", &p))
+                } else {
+                    env.path(&l.file, dir)
+                }
+            })
+            .transpose()?;
         let mut defs = vec![];
         let mut origins = BTreeMap::new();
         let adoption = document::Adoption::new(
@@ -418,6 +434,7 @@ impl Fragment {
                     pull,
                     reversible: reversible && origin.as_ref().is_none_or(|o| o.literal),
                     created,
+                    if_missing: self.if_missing,
                     origin,
                     adoption: adoption.clone(),
                     migration: None,
@@ -439,6 +456,9 @@ fn atom_id(p: &Path, s: &Selector) -> String {
 }
 fn overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
+}
+fn overlap_opt(a: Option<&Path>, b: &Path) -> bool {
+    a.is_some_and(|p| overlap(p, b))
 }
 impl Groups {
     pub(super) fn prepare(
@@ -469,6 +489,7 @@ impl Groups {
                     pull: None,
                     reversible: false,
                     created: a.created,
+                    if_missing: IfMissing::Create,
                     origin: None,
                     migration: None,
                     adoption: Default::default(),
@@ -489,7 +510,7 @@ impl Groups {
             }
         }
         for (p, g) in &self.0 {
-            if [p, &g.lock].iter().any(|k| {
+            if std::iter::once(p).chain(g.lock.as_ref()).any(|k| {
                 (env.isolated && !k.starts_with(&env.home))
                     || env.home.starts_with(k)
                     || overlap(k, &env.repo)
@@ -500,22 +521,28 @@ impl Groups {
             }
             if rows
                 .iter()
-                .any(|r| overlap(&r.target, p) || overlap(&r.target, &g.lock))
+                .any(|r| overlap(&r.target, p) || overlap_opt(g.lock.as_deref(), &r.target))
                 || ledger
                     .files
                     .keys()
-                    .any(|k| overlap(k, p) || overlap(k, &g.lock))
+                    .any(|k| overlap(k, p) || overlap_opt(g.lock.as_deref(), k))
                 || self
                     .0
                     .iter()
-                    .any(|(q, h)| q != p && overlap(q, p) || overlap(p, &h.lock))
+                    .any(|(q, h)| (q != p && overlap(q, p)) || overlap_opt(h.lock.as_deref(), p))
                 || ledger.shared.iter().any(|(q, h)| {
-                    q != p && overlap(q, p) || overlap(p, &h.lock) || overlap(q, &g.lock)
+                    (q != p && overlap(q, p))
+                        || overlap_opt(h.lock.as_deref(), p)
+                        || overlap_opt(g.lock.as_deref(), q)
                 })
                 || others.values().any(|l| {
-                    l.files.keys().any(|q| overlap(q, p) || overlap(q, &g.lock))
+                    l.files
+                        .keys()
+                        .any(|q| overlap(q, p) || overlap_opt(g.lock.as_deref(), q))
                         || l.shared.iter().any(|(q, h)| {
-                            overlap(p, q) || overlap(p, &h.lock) || overlap(q, &g.lock)
+                            overlap(p, q)
+                                || overlap_opt(h.lock.as_deref(), p)
+                                || overlap_opt(g.lock.as_deref(), q)
                         })
                 })
             {
@@ -527,7 +554,7 @@ impl Groups {
                 .shared
                 .iter()
                 .chain(others.values().flat_map(|l| &l.shared))
-                .any(|(p, g)| overlap(&r.target, p) || overlap(&r.target, &g.lock))
+                .any(|(p, g)| overlap(&r.target, p) || overlap_opt(g.lock.as_deref(), &r.target))
             {
                 return Err(err("E_OWNER_CONFLICT", &r.target));
             }
@@ -536,7 +563,12 @@ impl Groups {
             if g.atoms.values().all(|a| a.action == "release") {
                 continue;
             }
-            let text = read_doc(p)?;
+            let exists_on_disk = physical(p)?.is_some();
+            let text = if exists_on_disk {
+                read_doc(p)?
+            } else {
+                String::new()
+            };
             let prior = ledger.shared.get(p);
             let selectors = g
                 .atoms
@@ -554,6 +586,10 @@ impl Groups {
             ordered.sort_by_key(|(_, op)| op.order);
             for (key, op) in ordered {
                 if op.action == "release" {
+                    continue;
+                }
+                if !exists_on_disk && !op.withdrawn && op.if_missing == IfMissing::Skip {
+                    op.action = "skipped";
                     continue;
                 }
                 let (old, _, exists) = op
@@ -619,11 +655,12 @@ impl Groups {
             if g.changes_target() {
                 check_replace(p)?;
             }
-            if g.atoms
-                .values()
-                .any(|a| matches!(a.action, "record" | "publish" | "prune" | "forget"))
+            if let Some(lock) = &g.lock
+                && g.atoms
+                    .values()
+                    .any(|a| matches!(a.action, "record" | "publish" | "prune" | "forget"))
             {
-                check_lock(&g.lock)?;
+                check_lock(lock)?;
             }
         }
         Ok(())
@@ -637,7 +674,9 @@ impl Groups {
                 let fields = g
                     .atoms
                     .iter()
-                    .filter(|(_, op)| !matches!(op.action, "release" | "forget" | "prune"))
+                    .filter(|(_, op)| {
+                        !matches!(op.action, "release" | "forget" | "prune" | "skipped")
+                    })
                     .map(|(k, op)| (k, &op.desired))
                     .collect::<BTreeMap<_, _>>();
                 (p.clone(), digest(json!(fields).to_string().as_bytes()))
@@ -655,7 +694,7 @@ impl Groups {
                 let doc = read_doc(p)?;
                 let mut fields = BTreeMap::new();
                 for (k, op) in &g.atoms {
-                    if !matches!(op.action, "release" | "forget" | "prune") {
+                    if !matches!(op.action, "release" | "forget" | "prune" | "skipped") {
                         let (old, _, _) = op
                             .edit(g.format, &doc, None)
                             .map_err(|_| err("E_SHARED_FORMAT", p))?;
@@ -709,9 +748,11 @@ impl Groups {
         self.0.values().any(Group::changes_target)
     }
     pub(super) fn changed(&self) -> bool {
-        self.0
-            .values()
-            .any(|g| g.atoms.values().any(|a| a.action != "ok"))
+        self.0.values().any(|g| {
+            g.atoms
+                .values()
+                .any(|a| !matches!(a.action, "ok" | "skipped"))
+        })
     }
     pub(super) fn locks(&self) -> R<Vec<File>> {
         self.0
@@ -719,9 +760,9 @@ impl Groups {
             .filter(|g| {
                 g.atoms
                     .values()
-                    .any(|a| !matches!(a.action, "ok" | "release"))
+                    .any(|a| !matches!(a.action, "ok" | "release" | "skipped"))
             })
-            .map(|g| &g.lock)
+            .filter_map(|g| g.lock.as_ref())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|p| {
@@ -740,12 +781,21 @@ impl Groups {
     }
     pub(super) fn reserve(&self, l: &mut Ledger) {
         for (p, g) in &self.0 {
+            if g.atoms
+                .values()
+                .all(|a| matches!(a.action, "ok" | "skipped"))
+            {
+                continue;
+            }
             let c = l.shared.entry(p.clone()).or_insert_with(|| Claims {
                 format: g.format,
                 lock: g.lock.clone(),
                 atoms: BTreeMap::new(),
             });
             for (k, a) in &g.atoms {
+                if a.action == "skipped" {
+                    continue;
+                }
                 c.atoms.entry(k.clone()).or_insert_with(|| Owner {
                     unit: a.unit.clone(),
                     selector: a.selector.clone(),
@@ -764,10 +814,16 @@ impl Groups {
         done: &mut Vec<PathBuf>,
     ) -> R<()> {
         for (p, g) in &self.0 {
-            if g.atoms.values().all(|a| a.action == "ok") {
+            if g.atoms
+                .values()
+                .all(|a| matches!(a.action, "ok" | "skipped"))
+            {
                 continue;
             }
-            if g.atoms.values().any(|a| a.action != "release") {
+            if g.atoms
+                .values()
+                .any(|a| !matches!(a.action, "release" | "skipped"))
+            {
                 if disk(situ_pal::entry(p), p)? != *p {
                     return Err(err("E_TARGET_CHANGED", p));
                 }
@@ -784,7 +840,7 @@ impl Groups {
                 let mut ordered = g
                     .atoms
                     .values()
-                    .filter(|a| a.action != "release")
+                    .filter(|a| !matches!(a.action, "release" | "skipped"))
                     .collect::<Vec<_>>();
                 ordered.sort_by_key(|op| op.order);
                 for op in ordered {
@@ -823,7 +879,11 @@ impl Groups {
                     )?;
                 }
                 let actual = read_doc(p)?;
-                for op in g.atoms.values().filter(|a| a.action != "release") {
+                for op in g
+                    .atoms
+                    .values()
+                    .filter(|a| !matches!(a.action, "release" | "skipped"))
+                {
                     let (v, _, _) = op
                         .edit(g.format, &actual, None)
                         .map_err(|_| err("E_VERIFY", p))?;
@@ -834,6 +894,9 @@ impl Groups {
             }
             let c = l.shared.get_mut(p).ok_or_else(|| err("E_LEDGER", p))?;
             for (k, a) in &g.atoms {
+                if a.action == "skipped" {
+                    continue;
+                }
                 if matches!(a.action, "prune" | "release" | "forget") {
                     c.atoms.remove(k);
                 } else if let Some(owner) = c.atoms.get_mut(k) {
@@ -909,7 +972,7 @@ mod watch_observation_tests {
             path.clone(),
             Group {
                 format: Format::Json,
-                lock: tmp.path().join("app.lock"),
+                lock: Some(tmp.path().join("app.lock")),
                 atoms: BTreeMap::new(),
             },
         )]));

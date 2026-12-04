@@ -234,3 +234,31 @@ fn historical_lines_migrate_in_place_and_pull_a_literal_block() {
     s.run(&["apply"], 3);
     assert_eq!(s.text(), ambiguous);
 }
+#[test]
+fn patch_if_missing_skip_defers_until_target_exists() {
+    let s = Site::new();
+    s.unit(
+        "[[resources]]\ntype='patch'\ndirection='one_way'\nformat='json'\ntarget='${home}/settings'\nif_missing='skip'\n[resources.set]\nflags.enabled = true\n",
+    );
+    let status = s.run(&["--json", "status"], 0);
+    assert_eq!(status["items"][0]["status"], "skipped");
+    s.run(&["--json", "apply"], 0);
+    assert!(!s.doc().exists());
+    assert!(!s.state.join("situ/repos/demo.json").exists());
+
+    fs::write(s.doc(), r#"{"existing": 1}"#).unwrap();
+    s.run(&["--json", "status"], 2);
+    s.run(&["--json", "apply"], 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&s.text()).unwrap(),
+        json!({"existing": 1, "flags": {"enabled": true}})
+    );
+    s.run(&["--json", "status"], 0);
+
+    // If the application removes its own file later, keep skipping without recreating a stub.
+    fs::remove_file(s.doc()).unwrap();
+    let skipped = s.run(&["--json", "status"], 0);
+    assert_eq!(skipped["items"][0]["status"], "skipped");
+    s.run(&["--json", "apply"], 0);
+    assert!(!s.doc().exists());
+}
