@@ -7,6 +7,10 @@ version = "0.1.0-dev"
 edition = "2024"
 rust-version = "1.100"
 publish = false
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/StudentWeis/situ"
+description = "Cross-platform configuration and runtime state reconciler"
+readme = "README.md"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
