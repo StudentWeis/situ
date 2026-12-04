@@ -22,6 +22,22 @@ fn private_replace_never_splits_hardlinks_or_clobbers_on_create() {
     assert_eq!(fs::read(&p).unwrap(), b"three");
     assert!(is_private(&p).unwrap());
 }
+#[cfg(target_os = "macos")]
+#[test]
+fn private_entry_spelling_does_not_require_reading_file_contents() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let p = dir.path().join("PrivateFile");
+    fs::write(&p, b"private").unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+    let expected = dir.path().canonicalize().unwrap().join("PrivateFile");
+    assert_eq!(entry(&p).unwrap(), expected);
+    let alias = dir.path().join("privatefile");
+    if alias.exists() {
+        assert_eq!(entry(&alias).unwrap(), expected);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn publication_operates_on_link_entries_not_destinations() {

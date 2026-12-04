@@ -106,6 +106,11 @@ fn installation() -> io::Result<&'static str> {
     Ok(launcher)
 }
 
+pub(super) fn same_pin(a: &File, b: &File) -> io::Result<bool> {
+    let a = fs::fstat(a)?;
+    let b = fs::fstat(b)?;
+    Ok((a.st_dev, a.st_ino) == (b.st_dev, b.st_ino))
+}
 fn inspect(dir: &File, name: &str, owner: u32) -> io::Result<plan::Observation> {
     // Inspect the entry without opening a device/FIFO. Reopen only the pinned
     // regular inode for hashing, not a second lookup of the original name.
@@ -343,19 +348,22 @@ impl Write for LeaseStream {
 }
 
 fn configure(stream: &UnixStream) -> io::Result<()> {
+    // On Darwin an accepted socket inherits O_NONBLOCK from the listener.
+    // Only accept is polled; authenticated frames use bounded blocking I/O.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(WAIT))?;
     stream.set_write_timeout(Some(WAIT))
 }
 
 pub(super) fn worker_main() -> io::Result<()> {
     if !geteuid().is_root() || !getuid().is_root() {
-        return Err(denied());
+        return Err(crate::at("worker_credentials")(denied()));
     }
     let uid = env::var("SUDO_UID")
         .ok()
         .and_then(|s| s.parse::<u32>().ok())
         .filter(|u| *u != 0)
-        .ok_or_else(denied)?;
+        .ok_or_else(|| crate::at("sudo_caller_uid")(denied()))?;
     let mut args = env::args_os().skip(1);
     let mut arg = || {
         args.next()
@@ -377,20 +385,30 @@ pub(super) fn worker_main() -> io::Result<()> {
             return Err(denied());
         }
     }
-    let mut stream = UnixStream::connect_addr(&address)?;
-    configure(&stream)?;
+    let mut stream = UnixStream::connect_addr(&address).map_err(crate::at("worker_connect"))?;
+    configure(&stream).map_err(crate::at("worker_socket_options"))?;
+    #[cfg(target_os = "linux")]
+    verify_app(&mut stream, uid, pid).map_err(crate::at("caller_identity"))?;
+    #[cfg(target_os = "macos")]
     verify_app(&mut stream, uid, pid)?;
     let mut stream = LeaseStream {
         socket: stream,
         expires: Instant::now() + Duration::from_secs(300),
     };
-    let frame = plan::receive(&mut stream, approval)?;
-    let entries = plan::decode(&frame)?;
+    let frame = plan::receive(&mut stream, approval).map_err(crate::at("plan_receive"))?;
+    let entries = plan::decode(&frame).map_err(crate::at("plan_decode"))?;
     #[cfg(target_os = "macos")]
-    let dir = directory(&["private", "etc", "situ", "managed"])?;
+    let dir = directory(&["private", "etc", "situ", "managed"])
+        .map_err(crate::at("managed_directory"))?;
     #[cfg(target_os = "linux")]
-    let dir = directory(&["etc", "situ", "managed"])?;
-    serve_managed(&mut stream, &entries, dir, 0)
+    let dir = directory(&["etc", "situ", "managed"]).map_err(crate::at("managed_directory"))?;
+    serve_managed(&mut stream, &entries, dir, 0).map_err(|error| {
+        if crate::authorization_failure(&error).0 == "authorize" {
+            crate::at("file_protocol")(error)
+        } else {
+            error
+        }
+    })
 }
 
 fn serve_managed(
@@ -399,12 +417,15 @@ fn serve_managed(
     dir: File,
     owner: u32,
 ) -> io::Result<()> {
-    fs::flock(&dir, fs::FlockOperation::NonBlockingLockExclusive)?;
+    fs::flock(&dir, fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|e| crate::at("directory_lock")(e.into()))?;
     plan::serve_files(
         stream,
         entries,
-        |name| inspect(&dir, name, owner),
-        |entry, bytes, pin| publish(&dir, entry, bytes, owner, pin),
+        |name| inspect(&dir, name, owner).map_err(crate::at("file_inspection")),
+        |entry, bytes, pin| {
+            publish(&dir, entry, bytes, owner, pin).map_err(crate::at("file_publication"))
+        },
     )
 }
 

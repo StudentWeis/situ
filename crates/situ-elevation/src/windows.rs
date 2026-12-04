@@ -19,6 +19,9 @@ use windows_sys::Win32::{
 };
 #[path = "windows/policy.rs"]
 mod policy;
+pub(super) fn same_pin(a: &std::fs::File, b: &std::fs::File) -> io::Result<bool> {
+    Ok(policy::file_id(a)? == policy::file_id(b)?)
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()

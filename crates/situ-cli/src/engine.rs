@@ -1281,6 +1281,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             situ_elevation::Operation::CreatePrivateFile { path, bytes }
         });
     }
+    privileged.extend(groups.privileged()?);
     let mut worker = if privileged.is_empty() {
         None
     } else {
@@ -1470,7 +1471,13 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             super::event("verifying", json!({"completed":completed}));
         }
         failed_unit = None;
-        groups.commit(&env, &root.repo_id, &mut ledger, &mut completed)?;
+        groups.commit(
+            &env,
+            &root.repo_id,
+            &mut ledger,
+            &mut completed,
+            worker.as_mut(),
+        )?;
         live.commit(&env, &root, &mut ledger, &mut completed, &groups)
     })();
     let live_results = live.results();

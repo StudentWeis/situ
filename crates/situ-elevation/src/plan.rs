@@ -18,8 +18,14 @@ pub(super) struct Entry<'a> {
 }
 enum Intent<'a> {
     Inspect,
+    Document(Document),
     Create(&'a [u8]),
     Replace([u8; 32], &'a [u8]),
+}
+
+enum Document {
+    Fields(super::FieldFormat, Vec<super::JsonField>),
+    Blocks(Vec<super::TextBlock>),
 }
 
 fn valid(name: &str) -> bool {
@@ -66,7 +72,28 @@ pub(super) fn encode(ops: &[Operation], nonce: [u8; 32]) -> io::Result<Vec<u8>> 
     let mut frame = VERSION.to_vec();
     frame.extend_from_slice(&nonce);
     for op in ops {
+        let payload;
         let (path, tag, bytes) = match op {
+            Operation::PatchPrivateFields {
+                path,
+                format,
+                fields,
+            } => {
+                payload = serde_json::to_vec(fields).map_err(|_| denied())?;
+                (
+                    path,
+                    match format {
+                        super::FieldFormat::Json => b'J',
+                        super::FieldFormat::Jsonc => b'K',
+                        super::FieldFormat::Toml => b'T',
+                    },
+                    payload.as_slice(),
+                )
+            }
+            Operation::PatchPrivateBlocks { path, blocks } => {
+                payload = serde_json::to_vec(blocks).map_err(|_| denied())?;
+                (path, b'B', payload.as_slice())
+            }
             Operation::CreatePrivateFile { path, bytes } => (path, b'C', bytes.as_slice()),
             Operation::ReplacePrivateFile { path, bytes, .. } => (path, b'R', bytes.as_slice()),
             Operation::InspectPrivateFile { path } => (path, b'I', &[][..]),
@@ -124,6 +151,42 @@ pub(super) fn decode(frame: &[u8]) -> io::Result<Vec<Entry<'_>>> {
         let bytes = take(&mut s, n as usize)?;
         let intent = match (tag, expected) {
             (b'R', Some(hash)) => Intent::Replace(hash, bytes),
+            (b'J' | b'K' | b'T', None) if bytes.len() <= 65536 => {
+                let fields: Vec<super::JsonField> =
+                    serde_json::from_slice(bytes).map_err(|_| denied())?;
+                if !(1..=32).contains(&fields.len())
+                    || fields.iter().any(|f| {
+                        !(1..=16).contains(&f.path.len())
+                            || f.path.iter().any(|k| k.is_empty() || k.len() > 256)
+                    })
+                {
+                    return Err(denied());
+                }
+                let format = match tag {
+                    b'J' => super::FieldFormat::Json,
+                    b'K' => super::FieldFormat::Jsonc,
+                    b'T' => super::FieldFormat::Toml,
+                    _ => return Err(denied()),
+                };
+                Intent::Document(Document::Fields(format, fields))
+            }
+            (b'B', None) if bytes.len() <= 65536 => {
+                let blocks: Vec<super::TextBlock> =
+                    serde_json::from_slice(bytes).map_err(|_| denied())?;
+                let mut markers = HashSet::new();
+                let valid_part = |s: &str| {
+                    !s.trim().is_empty()
+                        && s.len() <= 256
+                        && !s.contains(['\r', '\n', '\0'])
+                        && !s.contains(" >>> ")
+                        && !s.contains(" <<< ")
+                };
+                if !(1..=32).contains(&blocks.len()) || blocks.iter().any(|b|
+                    !valid_part(&b.prefix) || !valid_part(&b.marker) || !markers.insert(&b.marker)
+                    || matches!(&b.change, super::BlockChange::Set(s) if s.contains(['\r','\0']) || s.contains(" >>> ") || s.contains(" <<< "))
+                ) { return Err(denied()); }
+                Intent::Document(Document::Blocks(blocks))
+            }
             (b'C', None) => Intent::Create(bytes),
             (b'I', None) if bytes.is_empty() => Intent::Inspect,
             _ => return Err(denied()),
@@ -139,7 +202,7 @@ pub(super) fn decode(frame: &[u8]) -> io::Result<Vec<Entry<'_>>> {
 impl<'a> Entry<'a> {
     pub fn bytes(&self) -> Option<&'a [u8]> {
         match self.intent {
-            Intent::Inspect => None,
+            Intent::Inspect | Intent::Document(_) => None,
             Intent::Create(bytes) | Intent::Replace(_, bytes) => Some(bytes),
         }
     }
@@ -148,7 +211,9 @@ impl<'a> Entry<'a> {
     }
     pub fn check(&self, current: FileState) -> io::Result<()> {
         match (&self.intent, current) {
-            (Intent::Inspect, _) | (Intent::Create(_), FileState::Absent) => Ok(()),
+            (Intent::Document(_), FileState::PrivateFile { .. })
+            | (Intent::Inspect, _)
+            | (Intent::Create(_), FileState::Absent) => Ok(()),
             (Intent::Replace(hash, _), FileState::PrivateFile { blake3, .. })
                 if hash == &blake3 =>
             {
@@ -206,6 +271,106 @@ impl Observation {
     }
 }
 
+fn render(mut file: &std::fs::File, doc: &Document) -> io::Result<([u8; 32], Vec<u8>)> {
+    use situ_core::document::{FieldEdit, Format, render_fields};
+    use std::io::Seek;
+    const LIMIT: usize = 128 * 1024;
+    file.rewind()?;
+    let mut text = String::new();
+    file.take((LIMIT + 1) as u64)
+        .read_to_string(&mut text)
+        .map_err(|_| denied())?;
+    if text.len() > LIMIT {
+        return Err(denied());
+    }
+    let output = match doc {
+        Document::Blocks(blocks) => render_blocks(&text, blocks)?,
+        Document::Fields(kind, fields) => {
+            let format = match kind {
+                super::FieldFormat::Json => {
+                    let src = text.strip_prefix('\u{feff}').unwrap_or(&text);
+                    let value: serde_json::Value =
+                        serde_json::from_str(src).map_err(|_| denied())?;
+                    if !value.is_object() {
+                        return Err(denied());
+                    }
+                    Format::Json
+                }
+                super::FieldFormat::Jsonc => Format::Jsonc,
+                super::FieldFormat::Toml => Format::Toml,
+            };
+            let edits: Vec<_> = fields
+                .iter()
+                .map(|f| FieldEdit {
+                    path: f.path.clone(),
+                    expected: f.expected.into(),
+                    desired: match &f.change {
+                        super::JsonChange::Set(v) => Some(v.clone()),
+                        super::JsonChange::Unset => None,
+                    },
+                })
+                .collect();
+            render_fields(format, &text, &edits).map_err(|_| denied())?
+        }
+    };
+    if output.len() > LIMIT {
+        return Err(denied());
+    }
+    Ok((
+        *blake3::hash(text.as_bytes()).as_bytes(),
+        output.into_bytes(),
+    ))
+}
+
+fn render_blocks(text: &str, blocks: &[super::TextBlock]) -> io::Result<String> {
+    use situ_core::document::{Format, Selector, disjoint, edit, fingerprint};
+    // Reject nested or unbalanced markers, including regions not in this plan.
+    let mut opened = None;
+    for line in text.strip_prefix('\u{feff}').unwrap_or(text).lines() {
+        if let Some(begin) = line.split_once(" >>> ") {
+            if opened.replace(begin).is_some() {
+                return Err(denied());
+            }
+        } else if let Some(end) = line.split_once(" <<< ")
+            && opened.take() != Some(end)
+        {
+            return Err(denied());
+        }
+    }
+    if opened.is_some() {
+        return Err(denied());
+    }
+    let selectors: Vec<_> = blocks
+        .iter()
+        .map(|b| Selector::Block {
+            prefix: b.prefix.clone(),
+            marker: b.marker.clone(),
+        })
+        .collect();
+    disjoint(text, selectors.iter().map(|s| (s, None))).map_err(|_| denied())?;
+    let mut staged = text.to_owned();
+    for (b, s) in blocks.iter().zip(&selectors) {
+        let desired = match &b.change {
+            super::BlockChange::Set(s) => Some(serde_json::Value::String(s.clone())),
+            super::BlockChange::Remove => None,
+        };
+        let (old, next, _) =
+            edit(Format::Text, &staged, s, Some(&desired), None, false).map_err(|_| denied())?;
+        if fingerprint(&old) != blake3::Hash::from_bytes(b.expected).to_hex().as_str()
+            || old
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.contains(" >>> ") || s.contains(" <<< "))
+        {
+            return Err(denied());
+        }
+        if old != desired {
+            staged = next;
+        }
+    }
+    Ok(staged)
+}
+
 /// Keep each replacement's original inode/file ID alive until its dispatch.
 /// A valid digest by itself cannot establish that the directory entry still
 /// names the same object seen by privileged preflight.
@@ -219,16 +384,41 @@ pub(super) fn serve_files(
     for e in entries {
         let obs = inspect(e.name)?;
         e.check(obs.state())?;
-        if e.replaces() {
+        if let Intent::Document(ref fields) = e.intent {
+            render(obs.handle()?, fields)?;
+        }
+        if e.replaces() || matches!(e.intent, Intent::Document(_)) {
             let Observation::File { pin, .. } = obs else {
                 return Err(denied());
             };
             pins.insert(e.name, pin);
         }
     }
-    serve(stream, entries, |e, advance| match (advance, e.bytes()) {
-        (true, Some(bytes)) => publish(e, bytes, pins.remove(e.name)),
-        _ => Ok(inspect(e.name)?.state()),
+    serve(stream, entries, |e, advance| {
+        if advance && let Intent::Document(ref fields) = e.intent {
+            let pin = pins.remove(e.name).ok_or_else(denied)?;
+            let (old, bytes) = render(&pin, fields)?;
+            if old == *blake3::hash(&bytes).as_bytes() {
+                let current = inspect(e.name)?;
+                if !super::backend::same_pin(&pin, current.handle()?)?
+                    || !matches!(current.state(), FileState::PrivateFile { blake3, .. } if blake3 == old)
+                {
+                    return Err(denied());
+                }
+                return Ok(current.state());
+            }
+            // The platform publisher rechecks the pinned identity and the digest of
+            // the exact bytes just rendered. No unrelated bytes cross the channel.
+            let replace = Entry {
+                name: e.name,
+                intent: Intent::Replace(old, &bytes),
+            };
+            return publish(&replace, &bytes, Some(pin));
+        }
+        match (advance, e.bytes()) {
+            (true, Some(bytes)) => publish(e, bytes, pins.remove(e.name)),
+            _ => Ok(inspect(e.name)?.state()),
+        }
     })
 }
 

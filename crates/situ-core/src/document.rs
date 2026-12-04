@@ -1,7 +1,80 @@
-use super::{Format, Selector, fingerprint};
+//! Pure document projections and edits. This module performs no file or process I/O.
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Format {
+    Text,
+    Json,
+    Jsonc,
+    Toml,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Selector {
+    Block {
+        prefix: String,
+        marker: String,
+    },
+    Field(Vec<String>),
+    Member {
+        path: Vec<String>,
+        hash: String,
+    },
+    Keyed {
+        path: Vec<String>,
+        key: String,
+        id: String,
+        field: Vec<String>,
+    },
+}
+impl Selector {
+    pub fn path(&self) -> Option<&[String]> {
+        match self {
+            Self::Field(p) | Self::Member { path: p, .. } | Self::Keyed { path: p, .. } => Some(p),
+            Self::Block { .. } => None,
+        }
+    }
+    pub fn same_entry(&self, other: &Self) -> bool {
+        matches!((self,other),(Self::Keyed{path:a,key:b,id:c,..},Self::Keyed{path:x,key:y,id:z,..}) if (a,b,c)==(x,y,z))
+    }
+    pub fn overlaps(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Field(a), Self::Field(b)) => a.starts_with(b) || b.starts_with(a),
+            (Self::Block { marker: a, .. }, Self::Block { marker: b, .. }) => a == b,
+            (Self::Member { path: a, hash: x }, Self::Member { path: b, hash: y }) if a == b => {
+                x == y
+            }
+            (
+                Self::Keyed {
+                    path: a,
+                    key: k,
+                    id: x,
+                    field: f,
+                },
+                Self::Keyed {
+                    path: b,
+                    key: l,
+                    id: y,
+                    field: g,
+                },
+            ) if a == b => k != l || (x == y && (f.starts_with(g) || g.starts_with(f))),
+            _ => match (self.path(), other.path()) {
+                (Some(a), Some(b)) => a.starts_with(b) || b.starts_with(a),
+                _ => true,
+            },
+        }
+    }
+}
+
+pub fn fingerprint(v: &Option<Value>) -> String {
+    blake3::hash(serde_json::json!([v.is_some(), v]).to_string().as_bytes())
+        .to_hex()
+        .to_string()
+}
 use jsonc_parser::cst::CstObject;
 mod adoption;
-pub(super) use adoption::{Adoption, Legacy};
+mod transaction;
+pub use adoption::{Adoption, Legacy};
 use anyhow::{Context, Result, bail, ensure};
 use jsonc_parser::{
     ParseOptions,
@@ -9,6 +82,7 @@ use jsonc_parser::{
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
+pub use transaction::{FieldEdit, render_fields};
 
 fn input(v: &Value) -> CstInputValue {
     match v {
@@ -72,7 +146,7 @@ fn delimited(doc: &str, begin: &str, end: &str) -> Result<Option<(usize, usize, 
 }
 /// Edit returns the old managed value and new text. Omitted means inspect only;
 /// Some(None) removes only the managed region. All offsets exclude the BOM.
-pub(super) fn edit(
+pub fn edit(
     format: Format,
     source: &str,
     sel: &Selector,
@@ -316,10 +390,15 @@ fn toml_val(v: &Value) -> Result<toml_edit::Value> {
 fn toml_field(t: &mut dyn toml_edit::TableLike, k: &str, v: &Option<Value>) -> Result<()> {
     if let Some(v) = v {
         let mut val = toml_val(v)?;
-        if let Some(old) = t.get(k).and_then(toml_edit::Item::as_value) {
-            *val.decor_mut() = old.decor().clone();
+        if let Some(item) = t.get_mut(k) {
+            if let Some(old) = item.as_value() {
+                *val.decor_mut() = old.decor().clone();
+            }
+            // Replace only the value: reinserting the key discards its prefix comments.
+            *item = val.into();
+        } else {
+            t.insert(k, val.into());
         }
-        t.insert(k, val.into());
     } else {
         t.remove(k);
     }
@@ -429,7 +508,7 @@ fn toml_change(
     }
     Ok(())
 }
-pub(super) fn disjoint<'a>(
+pub fn disjoint<'a>(
     src: &str,
     selectors: impl Iterator<Item = (&'a Selector, Option<&'a Adoption>)>,
 ) -> Result<()> {

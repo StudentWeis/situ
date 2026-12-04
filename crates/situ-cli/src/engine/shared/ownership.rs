@@ -4,6 +4,7 @@ fn record(l: &mut Ledger, p: &Path, g: &Group, key: &str, op: &Op, base: String,
     l.shared
         .entry(p.into())
         .or_insert_with(|| Claims {
+            elevate: g.elevate,
             format: g.format,
             lock: g.lock.clone(),
             atoms: BTreeMap::new(),
