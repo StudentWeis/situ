@@ -1227,3 +1227,19 @@ path='${home}/log'
     repo.run(&["apply"], 0);
     assert_eq!(fs::read(repo.home.join("log")).unwrap(), op);
 }
+#[test]
+fn machine_registry_hive_is_rejected_without_creating_state() {
+    let repo = Repo::new(
+        r#"[[stores]]
+name='prefs'
+store='win-reg'
+[stores.params]
+path='HKLM\SOFTWARE\SituFixture'
+[stores.values]
+answer={type='reg_dword',value=42}
+"#,
+    );
+    let plan = repo.run(&["plan"], 3);
+    assert!(plan.to_string().contains("E_STORE_PATH"), "{plan}");
+    assert!(!repo.state.exists());
+}

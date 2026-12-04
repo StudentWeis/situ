@@ -28,27 +28,21 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-15
             cli_bin: situ
-            worker_bin: situ-elevation-worker
           - target: x86_64-apple-darwin
             os: macos-15-intel
             cli_bin: situ
-            worker_bin: situ-elevation-worker
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             cli_bin: situ
-            worker_bin: situ-elevation-worker
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             cli_bin: situ
-            worker_bin: situ-elevation-worker
           - target: x86_64-pc-windows-msvc
             os: windows-2025
             cli_bin: situ.exe
-            worker_bin: situ-elevation-worker.exe
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
             cli_bin: situ.exe
-            worker_bin: situ-elevation-worker.exe
     steps:
       - name: Enable Windows longpaths
         if: runner.os == 'Windows'
@@ -98,30 +92,27 @@ jobs:
           rustup show active-toolchain
           rustup target add "${{ matrix.target }}"
 
-      - name: Build release binaries
+      - name: Build release binary
         run: cargo build --release --locked --workspace --bins --target ${{ matrix.target }}
 
-      - name: Verify macOS binaries have no Homebrew dynamic library dependencies
+      - name: Verify macOS binary has no Homebrew dynamic library dependencies
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          for bin in "${{ matrix.cli_bin }}" "${{ matrix.worker_bin }}"; do
-            path="target/${{ matrix.target }}/release/${bin}"
-            otool -L "$path"
-            if otool -L "$path" | grep -E '(/opt/homebrew|/usr/local)/'; then
-              echo "Unexpected non-system dylib dependency in $path" >&2
-              exit 1
-            fi
-          done
+          path="target/${{ matrix.target }}/release/${{ matrix.cli_bin }}"
+          otool -L "$path"
+          if otool -L "$path" | grep -E '(/opt/homebrew|/usr/local)/'; then
+            echo "Unexpected non-system dylib dependency in $path" >&2
+            exit 1
+          fi
 
-      - name: Stage binaries
+      - name: Stage binary
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "artifacts/${{ matrix.target }}"
           cp "target/${{ matrix.target }}/release/${{ matrix.cli_bin }}" "artifacts/${{ matrix.target }}/${{ matrix.cli_bin }}"
-          cp "target/${{ matrix.target }}/release/${{ matrix.worker_bin }}" "artifacts/${{ matrix.target }}/${{ matrix.worker_bin }}"
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -163,8 +154,7 @@ jobs:
             PKG_DIR="situ-v${VERSION}-${target}"
             mkdir -p "dist/${PKG_DIR}"
             cp "binaries/${target}/situ" "dist/${PKG_DIR}/situ"
-            cp "binaries/${target}/situ-elevation-worker" "dist/${PKG_DIR}/situ-elevation-worker"
-            chmod +x "dist/${PKG_DIR}/situ" "dist/${PKG_DIR}/situ-elevation-worker"
+            chmod +x "dist/${PKG_DIR}/situ"
             cp README.md LICENSE-MIT LICENSE-APACHE "dist/${PKG_DIR}/"
             tar -C dist -cJf "dist/${PKG_DIR}.tar.xz" "${PKG_DIR}"
             rm -rf "dist/${PKG_DIR}"
@@ -174,7 +164,6 @@ jobs:
             PKG_DIR="situ-v${VERSION}-${target}"
             mkdir -p "dist/${PKG_DIR}"
             cp "binaries/${target}/situ.exe" "dist/${PKG_DIR}/situ.exe"
-            cp "binaries/${target}/situ-elevation-worker.exe" "dist/${PKG_DIR}/situ-elevation-worker.exe"
             cp README.md LICENSE-MIT LICENSE-APACHE "dist/${PKG_DIR}/"
             (cd dist && zip -rq "${PKG_DIR}.zip" "${PKG_DIR}")
             rm -rf "dist/${PKG_DIR}"

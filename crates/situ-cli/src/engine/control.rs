@@ -82,7 +82,7 @@ pub(super) fn backup(env: &Env, r: &Row, run: &mut Option<PathBuf>) -> R<PathBuf
 pub(super) fn process_check(rows: &[Row]) -> R<()> {
     let names: BTreeSet<_> = rows
         .iter()
-        .filter(|r| matches!(r.action, "publish" | "prune" | "replace_privileged"))
+        .filter(|r| matches!(r.action, "publish" | "prune"))
         .flat_map(|r| r.conflict_processes.iter().cloned())
         .collect();
     if names.is_empty() {
@@ -218,9 +218,8 @@ pub(super) fn physical_claims(
                 paths.insert(g.lock.clone());
             }
         }
-        // Alias detection compares distinct claimed paths. With no pair to
-        // compare, don't require an unprivileged identity handle just to plan
-        // a private file operation. The publisher still checks its link count.
+        // Alias detection compares distinct claimed paths. With fewer than two
+        // paths, skip pairwise comparison; the publisher still checks link count.
         if paths.len() < 2 {
             return Ok(());
         }

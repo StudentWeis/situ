@@ -60,7 +60,6 @@ pub struct Capabilities {
     pub apply: bool,
     pub unset: bool,
     pub pull: bool,
-    pub requires_elevation: bool,
     pub stage: Stage,
     pub concurrency: Concurrency,
 }

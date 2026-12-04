@@ -280,9 +280,6 @@ enum Task {
 }
 #[derive(Default, Serialize)]
 pub(super) struct Plan {
-    #[cfg(windows)]
-    #[serde(skip)]
-    machine_ids: BTreeMap<String, [u8; 32]>,
     jobs: Vec<Job>,
     removals: Vec<removal::Remove>,
     issues: Vec<Value>,
@@ -453,19 +450,6 @@ impl Plan {
             }
         }
     }
-    #[cfg(windows)]
-    pub(super) fn machine_operations(
-        &mut self,
-        l: &mut Ledger,
-    ) -> R<Vec<situ_elevation::Operation>> {
-        let mut ops = Vec::new();
-        for j in self.jobs.iter().filter(|j| j.decision == "check_machine") {
-            let (id, op) = store::machine_operation(j, l)?;
-            self.machine_ids.insert(j.id.clone(), id);
-            ops.push(op);
-        }
-        Ok(ops)
-    }
     pub(super) fn results(&self) -> Value {
         json!({"items":self.results,"warnings":self.warnings})
     }
@@ -476,7 +460,6 @@ impl Plan {
         l: &mut Ledger,
         completed: &mut Vec<PathBuf>,
         groups: &shared::Groups,
-        #[cfg(windows)] mut worker: Option<&mut situ_elevation::Session>,
     ) -> R<()> {
         for stage in ["files", "stores", "activate"] {
             for item in self.removals.iter().filter(|i| i.stage == stage) {
@@ -495,21 +478,10 @@ impl Plan {
                 let h = Host::new(e, r, j)?;
                 h.check(j)?;
                 let current = h.call(j, "describe", json!({}))?;
-                if j.claims != plan::resolve_claims(j, e, &current)?
-                    || (current["capabilities"]["requires_elevation"] == true)
-                        != store::machine(j, e)
-                {
+                if j.claims != plan::resolve_claims(j, e, &current)? {
                     return Err(err("E_PLAN_CHANGED", &j.dir));
                 }
                 let result = match &j.task {
-                    #[cfg(windows)]
-                    Task::Store { .. } if store::machine(j, e) => store::commit_machine(
-                        j,
-                        &h,
-                        l,
-                        self.machine_ids.get(&j.id),
-                        worker.as_deref_mut(),
-                    ),
                     Task::Store { .. } => store::commit(j, &h, l),
                     Task::Effect { .. } => runtime::commit(j, &h, l, groups),
                 };

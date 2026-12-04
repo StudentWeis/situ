@@ -108,9 +108,7 @@ pub(super) struct Remove {
 }
 fn read(j: &Job, h: &Host<'_>, l: &Ledger) -> R<(&'static str, Value)> {
     let desc = h.call(j, "describe", json!({}))?;
-    if plan::resolve_claims(j, h.e, &desc)? != j.claims
-        || desc["capabilities"]["requires_elevation"] == true
-    {
+    if plan::resolve_claims(j, h.e, &desc)? != j.claims {
         return Err(err("E_CLAIM_CHANGED", &j.dir));
     }
     let op = l.live.cleanup_intents.get(&j.id);

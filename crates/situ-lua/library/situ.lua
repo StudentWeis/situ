@@ -34,7 +34,6 @@
 ---@field env table<string,string>?
 ---@field timeout integer? Timeout in milliseconds (1..300000).
 ---@field stdin string?
----@field elevate boolean?
 ---@class situ.Output
 ---@field code integer?
 ---@field signal integer?

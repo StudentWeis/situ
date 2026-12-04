@@ -5,7 +5,6 @@ fn missing<T>(r: io::Result<T>) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => bail!("E_ELEVATION_REQUIRED"),
         Err(e) => Err(e.into()),
     }
 }
@@ -107,8 +106,6 @@ pub(super) fn access(loc: &str, key: &str, v: Option<&V>) -> Result<V> {
     let (h, k) = loc.split_once('\\').context("E_STORE_PATH")?;
     let root = RegKey::predef(match h {
         "HKCU" => HKEY_CURRENT_USER,
-        "HKLM" if v.is_none() => HKEY_LOCAL_MACHINE,
-        "HKLM" => bail!("E_ELEVATION_REQUIRED"),
         _ => bail!("E_STORE_PATH"),
     });
     match v {

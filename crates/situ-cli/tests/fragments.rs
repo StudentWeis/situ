@@ -61,14 +61,19 @@ impl Site {
     }
 }
 #[test]
-fn isolated_private_field_plan_never_downgrades_to_an_ordinary_patch() {
-    let site = Site::new();
-    fs::write(site.doc(), r#"{"owned":7}"#).unwrap();
-    site.unit("[[resources]]\ntype='patch'\nelevate=true\ndirection='one_way'\nformat='json'\ntarget='${home}/settings'\nlock_strategy={file='${home}/app.lock'}\nset={owned=9}");
-    let plan = site.run(&["plan", "--json"], 3);
-    assert!(plan.to_string().contains("E_ELEVATION_REQUIRED"));
-    assert_eq!(site.text(), r#"{"owned":7}"#);
-    assert!(!site.state.exists());
+fn unsupported_elevate_field_is_rejected_without_touching_target_or_state() {
+    for body in [
+        "[[resources]]\ntype='patch'\nelevate=true\ndirection='one_way'\nformat='json'\ntarget='${home}/settings'\nlock_strategy={file='${home}/app.lock'}\nset={owned=9}",
+        "[[resources]]\ntype='file'\nelevate=true\ncontent='changed'\ntarget='${home}/settings'",
+    ] {
+        let site = Site::new();
+        fs::write(site.doc(), r#"{"owned":7}"#).unwrap();
+        site.unit(body);
+        let plan = site.run(&["plan", "--json"], 3);
+        assert!(plan.to_string().contains("E_MANIFEST_INVALID"));
+        assert_eq!(site.text(), r#"{"owned":7}"#);
+        assert!(!site.state.exists());
+    }
 }
 
 const ARRAYS: &str = r#"[[resources.lists]]

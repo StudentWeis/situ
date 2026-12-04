@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Breaking Changes
+
+- **User-space scope only**: Removed `situ-elevation` and the `situ-elevation-worker` binary so `situ` ships as a single user-space binary without privilege elevation.
+- **Manifest, Lua, and protocol cleanup**: Removed `elevate` from file/patch/block resources and Lua `situ.CommandOptions`, removed `requires_elevation` from store `Capabilities`, and restricted `win-reg` to `HKCU` (`HKLM` paths now return `E_STORE_PATH`).
+
 ## [0.1.0] - 2026-12-04
 
 Initial cross-platform release of `situ` and `situ-elevation-worker` for macOS, Linux, and Windows.

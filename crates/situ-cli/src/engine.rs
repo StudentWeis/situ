@@ -148,8 +148,6 @@ struct Resource {
     #[serde(default)]
     private: bool,
     #[serde(default)]
-    elevate: bool,
-    #[serde(default)]
     sensitive: bool,
     #[serde(default)]
     backup: bool,
@@ -340,7 +338,6 @@ fn save(env: &Env, id: &str, ledger: &Ledger) -> R<()> {
 }
 #[derive(Serialize)]
 struct Row {
-    needs_privileged_read: bool,
     resource: Option<usize>,
     materialize: Option<PathBuf>,
     junction: bool,
@@ -358,7 +355,6 @@ struct Row {
     mode: Option<u32>,
     prior_mode: Option<u32>,
     pull_source: bool,
-    elevate: bool,
     backup: bool,
     conflict_processes: Vec<String>,
 }
@@ -423,9 +419,6 @@ fn preflight(
     } else {
         Ok((rows, groups))
     }
-}
-fn worker_path(target: &Path) -> R<PathBuf> {
-    situ_elevation::managed_target(target).map_err(|_| err("E_ELEVATION_REQUIRED", target))
 }
 struct CompileIssue {
     error: Diagnostic,
@@ -526,7 +519,6 @@ fn compile_files(
                         {
                             return Err(err("E_OWNER_CONFLICT", &p));
                         }
-                        let needs_read = r.elevate && metadata(&p)?.is_some();
                         if r.kind == Kind::File
                             && materialize.is_none()
                             && env.isolated
@@ -534,18 +526,14 @@ fn compile_files(
                         {
                             return Err(err("E_ISOLATED_WRITE_ESCAPE", &p));
                         }
-                        let local = if needs_read {
-                            None
-                        } else {
-                            current(
-                                &p,
-                                if materialize.is_some() {
-                                    Kind::Link
-                                } else {
-                                    r.kind
-                                },
-                            )?
-                        };
+                        let local = current(
+                            &p,
+                            if materialize.is_some() {
+                                Kind::Link
+                            } else {
+                                r.kind
+                            },
+                        )?;
                         let payload = match r.kind {
                             Kind::Link => source
                                 .to_str()
@@ -586,22 +574,7 @@ fn compile_files(
                         let local = local.as_ref().map(|b| digest(b));
                         let base = ledger.files.get(&p).and_then(|a| a.base.clone());
                         let mode = control::requested_mode(&r, &p)?;
-                        let prior_mode = if r.elevate {
-                            None
-                        } else {
-                            control::local_mode(&p, mode)?
-                        };
-                        if r.elevate
-                            && (env.isolated
-                                || worker_path(&p).is_err()
-                                || r.kind != Kind::File
-                                || mode != Some(0o600)
-                                || on_remove == OnRemove::Prune
-                                || pull_source
-                                || r.backup)
-                        {
-                            return Err(err("E_ELEVATION_REQUIRED", &p));
-                        }
+                        let prior_mode = control::local_mode(&p, mode)?;
                         let action = match compare(&desired, base.as_ref(), local.as_ref()) {
                             Difference::Equal { repair_base: false }
                                 if ledger
@@ -623,13 +596,6 @@ fn compile_files(
                         }
                         let action = if materialize.is_some() {
                             "publish"
-                        } else {
-                            action
-                        };
-                        let action = if needs_read && base.as_ref().is_some_and(|b| b != &desired) {
-                            "replace_privileged"
-                        } else if needs_read {
-                            "inspect_privileged"
                         } else {
                             action
                         };
@@ -658,14 +624,12 @@ fn compile_files(
                             return Err(err("E_TARGET_HARDLINK", &p));
                         }
                         rows.push(Row {
-                            needs_privileged_read: needs_read,
                             resource: Some(index),
                             unit: name.clone(),
                             on_remove,
                             mode,
                             prior_mode,
                             pull_source,
-                            elevate: r.elevate,
                             backup: r.backup && !r.sensitive && !r.private && materialize.is_none(),
                             materialize,
                             junction: r.windows_dir_link.is_some(),
@@ -763,7 +727,6 @@ fn compile_files(
             (action, local)
         };
         rows.push(Row {
-            needs_privileged_read: false,
             resource: None,
             target: p.clone(),
             kind: a.kind,
@@ -771,7 +734,6 @@ fn compile_files(
             mode: None,
             prior_mode: None,
             pull_source: false,
-            elevate: false,
             backup: false,
             materialize: None,
             junction: false,
@@ -1218,12 +1180,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
                 matches!(cmd, Command::Status { .. })
                     && (live.pending()
                         || groups.pending()
-                        || rows.iter().any(|r| {
-                            matches!(
-                                r.action,
-                                "publish" | "prune" | "inspect_privileged" | "replace_privileged"
-                            )
-                        })),
+                        || rows.iter().any(|r| matches!(r.action, "publish" | "prune"))),
             ) * 2,
         ));
     }
@@ -1253,67 +1210,6 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             return Err(err("E_PLAN_CHANGED", &env.repo));
         }
     }
-    let inspections = rows
-        .iter()
-        .filter(|r| r.action == "inspect_privileged")
-        .collect::<Vec<_>>();
-    let mut privileged = vec![];
-    for r in &inspections {
-        privileged.push(situ_elevation::Operation::InspectPrivateFile {
-            path: worker_path(&r.target)?,
-        });
-    }
-    for r in rows
-        .iter()
-        .filter(|r| r.elevate && matches!(r.action, "publish" | "replace_privileged"))
-    {
-        let path = worker_path(&r.target)?;
-        let bytes = r.payload.clone();
-        privileged.push(if r.action == "replace_privileged" {
-            situ_elevation::Operation::ReplacePrivateFile {
-                path,
-                bytes,
-                expected_blake3: *blake3::Hash::from_hex(r.base.as_deref().unwrap_or(""))
-                    .map_err(|_| err("E_LEDGER", &r.target))?
-                    .as_bytes(),
-            }
-        } else {
-            situ_elevation::Operation::CreatePrivateFile { path, bytes }
-        });
-    }
-    privileged.extend(groups.privileged()?);
-    #[cfg(windows)]
-    privileged.extend(live.machine_operations(&mut ledger)?);
-    let mut worker = if privileged.is_empty() {
-        None
-    } else {
-        if cli.json_events {
-            super::event("authenticating", json!({}));
-        }
-        Some(
-            situ_elevation::Session::authorize(privileged, env.isolated).map_err(|cause| {
-                if cli.json_events {
-                    let (stage, os_error) = situ_elevation::authorization_failure(&cause);
-                    super::event(
-                        "authorization_failed",
-                        json!({ "stage": stage, "os_error": os_error }),
-                    );
-                }
-                err("E_ELEVATION_DENIED", &env.repo)
-            })?,
-        )
-    };
-    for row in inspections {
-        let state = worker
-            .as_mut()
-            .ok_or_else(|| err("E_ELEVATION_REQUIRED", &row.target))?
-            .apply_next()
-            .map_err(|_| err("E_ELEVATION_READ", &row.target))?;
-        if !matches!(state,situ_elevation::FileState::PrivateFile{blake3,..} if blake3::Hash::from_bytes(blake3).to_hex().as_str()==row.desired)
-        {
-            return Err(err("E_PRIVILEGED_REPLAN", &row.target));
-        }
-    }
     if live.changed() || groups.changed() || rows.iter().any(|r| r.action != "ok") {
         live.reserve(&mut ledger);
         groups.reserve(&mut ledger);
@@ -1339,21 +1235,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             failed_unit = Some(r.target.clone());
             let mut apply = || -> R<()> {
                 let p = &r.target;
-                if matches!(r.action, "release" | "inspect_privileged") {
-                    return Ok(());
-                }
-                if r.elevate && matches!(r.action, "publish" | "replace_privileged") {
-                    // The worker checks the expected absent entry and verifies content/mode
-                    // before acknowledging. A lost reply is not a successful publication.
-                    let result = worker
-                        .as_mut()
-                        .ok_or_else(|| err("E_ELEVATION_REQUIRED", p))?
-                        .apply_next()
-                        .map_err(|_| err("E_ELEVATED_OUTCOME_UNKNOWN", p))?;
-                    if !matches!(result,situ_elevation::FileState::PrivateFile{blake3,..} if blake3::Hash::from_bytes(blake3).to_hex().as_str()==r.desired)
-                    {
-                        return Err(err("E_VERIFY", p));
-                    }
+                if r.action == "release" {
                     return Ok(());
                 }
                 if disk(situ_pal::entry(p), p)? != *p
@@ -1473,22 +1355,8 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             super::event("verifying", json!({"completed":completed}));
         }
         failed_unit = None;
-        groups.commit(
-            &env,
-            &root.repo_id,
-            &mut ledger,
-            &mut completed,
-            worker.as_mut(),
-        )?;
-        live.commit(
-            &env,
-            &root,
-            &mut ledger,
-            &mut completed,
-            &groups,
-            #[cfg(windows)]
-            worker.as_mut(),
-        )
+        groups.commit(&env, &root.repo_id, &mut ledger, &mut completed)?;
+        live.commit(&env, &root, &mut ledger, &mut completed, &groups)
     })();
     let live_results = live.results();
     let mut items = live_results["items"]
@@ -1507,7 +1375,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             }
         } else {
             match s {
-                "publish" | "replace_privileged" => "applied",
+                "publish" => "applied",
                 "prune" => "pruned",
                 "release" | "forget" => "released",
                 _ => "recorded",

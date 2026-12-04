@@ -420,7 +420,7 @@ fn plugin_error(x: &anyhow::Error, dir: &Path) -> Diagnostic {
         "E_ISOLATED_EXEC",
         "E_ISOLATED_HOST_IPC",
         "E_PLUGIN_MISSING",
-        "E_ELEVATION_REQUIRED",
+        "E_STORE_PATH",
         "E_EXEC_ARGV",
         "E_STORE_TYPE",
         "E_OWNER_CONFLICT",

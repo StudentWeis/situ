@@ -215,7 +215,6 @@ impl Sources {
             "E_SOURCE_TYPE" | "E_SOURCE_ESCAPE" | "E_TEXT_ENCODING" => "source",
             "E_FILE_MODE"
             | "E_LINK_POLICY"
-            | "E_ELEVATION_REQUIRED"
             | "E_NATIVE_PERMISSIONS"
             | "E_TARGET_HARDLINK"
             | "E_TARGET_TYPE"

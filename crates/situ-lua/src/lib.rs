@@ -49,15 +49,14 @@ impl Method {
         matches!(self, Self::Apply | Self::ApplyBatch | Self::Cleanup)
     }
 }
-/// All grants default to denied. `isolated_roots = Some(..)` disables every external command,
-/// including elevation. Only inject environment variables explicitly intended for this plugin.
+/// All grants default to denied. `isolated_roots = Some(..)` disables every external command.
+/// Only inject environment variables explicitly intended for this plugin.
 #[derive(Default)]
 pub struct Context<'a> {
     pub claims: Vec<Claim>,
     pub isolated_roots: Option<Vec<PathBuf>>,
     pub env: BTreeMap<String, String>,
     pub runner: Option<&'a dyn Runner>,
-    pub allow_elevation: bool,
 }
 /// An approved snapshot is stable throughout a plan. Re-load/recheck approvals at commit time.
 pub struct RuntimePath {
@@ -209,7 +208,7 @@ impl RuntimePath {
             if method == Method::Health
                 && let Value::Function(f) = &def
             {
-                library::commands(scope, &situ, ctx, false)?;
+                library::commands(scope, &situ, ctx)?;
                 return library::json(&lua, f.call(lua.to_value(request)?)?);
             }
             let Value::Table(mut def) = def else {
@@ -233,7 +232,7 @@ impl RuntimePath {
             }
             let f: Function = def.raw_get(method.name())?;
             if method != Method::Describe {
-                library::commands(scope, &situ, ctx, method.writes())?;
+                library::commands(scope, &situ, ctx)?;
                 if method.writes() {
                     files::writes(&lua, &fs, ctx)?;
                     if let Some(cb) = checkpoint {

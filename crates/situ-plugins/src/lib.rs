@@ -82,7 +82,7 @@ fn describe(plugin: &str, r: &V) -> Result<V> {
             .push(json!({"kind":"file","target":store::copy_target(plugin,r,k)?}));
     }
     Ok(
-        json!({"kind":if store{"store"}else{"effector"},"params_schema":{"type":"object","properties":props,"required":required,"additionalProperties":false},"claims":claims,"dynamic_paths":true,"capabilities":if store{json!({"read":true,"apply":true,"unset":true,"pull":true,"requires_elevation":plugin=="win-reg"&&r["isolated_home"]!=true&&r["params"]["path"].as_str().is_some_and(|s|s.starts_with("HKLM\\")),"stage":"stores","concurrency":"best_effort"})}else{V::Null},"unknown_recovery":"block"}),
+        json!({"kind":if store{"store"}else{"effector"},"params_schema":{"type":"object","properties":props,"required":required,"additionalProperties":false},"claims":claims,"dynamic_paths":true,"capabilities":if store{json!({"read":true,"apply":true,"unset":true,"pull":true,"stage":"stores","concurrency":"best_effort"})}else{V::Null},"unknown_recovery":"block"}),
     )
 }
 
@@ -104,7 +104,6 @@ pub fn call(plugin: &str, method: &str, request: &V) -> Result<V> {
 fn exec(method: &str, r: &V) -> Result<V> {
     ensure!(!isolated(r)?, "E_ISOLATED_EXEC");
     let p = &r["params"];
-    ensure!(p["elevate"].as_bool() != Some(true), "E_ELEVATION_REQUIRED");
     let ms = match p.get("timeout_ms") {
         None => 30000,
         Some(t) => t

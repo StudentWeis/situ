@@ -1,9 +1,9 @@
 [workspace]
-members = ["crates/situ-core", "crates/situ-cli", "crates/situ-pal", "crates/situ-protocol", "crates/situ-lua", "crates/situ-pack", "crates/situ-plugins", "crates/situ-elevation"]
+members = ["crates/situ-core", "crates/situ-cli", "crates/situ-pal", "crates/situ-protocol", "crates/situ-lua", "crates/situ-pack", "crates/situ-plugins"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0-dev"
 edition = "2024"
 rust-version = "1.100"
 publish = false

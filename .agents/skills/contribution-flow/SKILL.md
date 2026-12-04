@@ -63,7 +63,7 @@ make check
 make test
 ```
 
-Nothing smaller replaces the selected gate; a single targeted test does not. Run file tests in isolated test directories and use dedicated environments for registry, service, and elevation acceptance tests. In shared worktrees, all included workers must finish their paths before combined verification and staging.
+Nothing smaller replaces the selected gate; a single targeted test does not. Run file tests in isolated test directories and use dedicated environments for native store and user-service acceptance tests. In shared worktrees, all included workers must finish their paths before combined verification and staging.
 
 ## 4. Commit
 

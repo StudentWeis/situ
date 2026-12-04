@@ -1,5 +1,5 @@
 use super::{Context, error};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use mlua::{Lua, LuaSerdeExt, Scope, Table, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
@@ -223,7 +223,6 @@ pub struct CommandOptions {
     pub env: BTreeMap<String, String>,
     pub stdin: Option<String>,
     pub timeout: Option<u64>,
-    pub elevate: bool,
 }
 #[derive(Debug)]
 #[non_exhaustive]
@@ -244,11 +243,10 @@ pub struct CommandOutput {
 pub trait Runner {
     fn run(&self, request: CommandRequest) -> Result<CommandOutput>;
 }
-/// PAL-backed native runner. Elevated requests need a separately authenticated worker implementation.
+/// PAL-backed native runner.
 pub struct NativeRunner;
 impl Runner for NativeRunner {
     fn run(&self, r: CommandRequest) -> Result<CommandOutput> {
-        ensure!(!r.options.elevate, "no elevation worker configured");
         let mut cmd = if r.shim {
             #[cfg(windows)]
             {
@@ -307,7 +305,6 @@ pub(crate) fn commands<'s, 'e: 's>(
     scope: &'s Scope<'s, 'e>,
     t: &Table,
     ctx: &'e Context<'e>,
-    write: bool,
 ) -> mlua::Result<()> {
     let run = move |lua: &Lua, argv: Vec<String>, opts: Option<Table>, shim: bool| {
         if ctx.isolated_roots.is_some() {
@@ -320,9 +317,6 @@ pub(crate) fn commands<'s, 'e: 's>(
             Some(v) => serde_json::from_value(json(lua, Value::Table(v))?).map_err(error)?,
             None => CommandOptions::default(),
         };
-        if options.elevate && (!write || !ctx.allow_elevation) {
-            return Err(error("elevation not authorized"));
-        }
         let ms = options.timeout.unwrap_or(30000);
         if !(1..=300000).contains(&ms) {
             return Err(error("timeout outside 1..300000ms"));

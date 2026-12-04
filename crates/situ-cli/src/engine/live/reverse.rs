@@ -88,7 +88,7 @@ fn init<'a>(e: &'a Env, r: &'a Root, j: &mut Job) -> R<Host<'a>> {
     if let Some(schema) = desc.get("params_schema") {
         schema::validate(schema, &j.params, &j.dir)?;
     }
-    if caps["pull"] != true || caps["read"] != true || caps["requires_elevation"] == true {
+    if caps["pull"] != true || caps["read"] != true {
         return Err(err("E_STORE_PULL", &j.dir));
     }
     j.claims = plan::resolve_claims(j, e, &desc)?;

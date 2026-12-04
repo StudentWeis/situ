@@ -1404,7 +1404,7 @@ dependencies = [
 
 [[package]]
 name = "situ-cli"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1415,7 +1415,6 @@ dependencies = [
  "serde",
  "serde_json",
  "situ-core",
- "situ-elevation",
  "situ-lua",
  "situ-pack",
  "situ-pal",
@@ -1429,7 +1428,7 @@ dependencies = [
 
 [[package]]
 name = "situ-core"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1442,23 +1441,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "situ-elevation"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "getrandom",
- "libc",
- "rustix",
- "serde",
- "serde_json",
- "situ-core",
- "windows-sys 0.61.2",
- "winreg",
-]
-
-[[package]]
 name = "situ-lua"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1485,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "situ-pack"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1499,7 +1483,7 @@ dependencies = [
 
 [[package]]
 name = "situ-pal"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "dunce",
  "file-id",
@@ -1517,7 +1501,7 @@ dependencies = [
 
 [[package]]
 name = "situ-plugins"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1533,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "situ-protocol"
-version = "0.1.0"
+version = "0.2.0-dev"
 dependencies = [
  "schemars",
  "serde",
