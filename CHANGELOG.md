@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0] - 2026-12-04
+
+### Improvements
+
+- **Optional `lock_strategy` on shared fragments**: `block` and `patch` resources can now omit `lock_strategy` and rely on atomic same-directory publication with physical identity checks; when `lock_strategy = { file = "..." }` is declared, cooperative file locking is still strictly enforced.
+- **Skip missing shared targets (`if_missing = "skip"`)**: Shared `patch` and `block` resources now support `if_missing = "skip"` so application-owned files (such as login-initialized state) are skipped cleanly without creating stub files or ledger claims until the target exists.
+- **Nonexistent `HOME` support for read-only previews**: `plan`, `status`, `pull-diff`, and `validate` now resolve a nonexistent `HOME` / `--home` path through existing ancestors without creating the directory on disk, while `apply` creates it only when writing.
+
 ## [0.1.0] - 2026-12-04
 
 Initial cross-platform release of `situ` for macOS, Linux, and Windows.
