@@ -14,7 +14,7 @@ use std::{
 #[command(
     name = "situ",
     version,
-    about = "Configuration and runtime state reconciler (development build)"
+    about = "Configuration and runtime state reconciler"
 )]
 struct Cli {
     #[arg(long, global = true, default_value = ".")]

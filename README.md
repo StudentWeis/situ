@@ -2,7 +2,7 @@
 
 situ manages configuration files and settings on macOS, Linux, and Windows. It compares the configuration in your repository with the live target and the last state it recorded. If you edit a managed file on the machine, `apply` reports the drift rather than silently overwriting your edit. For bidirectional resources, `pull-diff` lets you inspect changes before pulling them back into the repository.
 
-**Status:** `0.1.0-dev` (preparing `0.1.0`). Start with an isolated file target.
+**Status:** `0.1.0`. Start with an isolated file target.
 
 ## Restricted elevation scope (`0.1.0`)
 
