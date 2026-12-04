@@ -74,6 +74,14 @@ try {
         $task = Find-Task
         if (!$task -or $task.Path -cne $uri -or $task.Definition.Principal.RunLevel -ne 0) { throw 'Owned unelevated task missing' }
         [IO.File]::WriteAllText($manifest,$header,$enc)
+        $spec.RegistrationInfo.URI = $uri + '-wrong'
+        [IO.File]::WriteAllText($xml,$spec.XmlText,$enc)
+        Apply-Fixture 3
+        if (!(Find-Task)) { throw 'Foreign-anchor withdrawal removed registered task' }
+        $spec.RegistrationInfo.URI = $uri
+        $document = [xml]$spec.XmlText
+        $writer = [Xml.XmlWriter]::Create($xml,$settings)
+        try { $document.Save($writer) } finally { $writer.Dispose() }
         Apply-Fixture 0
         if (Find-Task) { throw 'Withdrawal left task registered' }
     } finally {

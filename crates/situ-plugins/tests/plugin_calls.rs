@@ -66,6 +66,39 @@ fn isolated_calls_never_reach_host_managers() {
         assert!(call(plugin, "apply", &Value::Null).is_err());
     }
 }
+#[cfg(windows)]
+#[test]
+fn windows_exec_requires_an_explicit_batch_contract() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    // Canonicalize to expand 8.3 short temp paths (e.g. RUNNER~1) before batch contract checks.
+    let base = dir.path().canonicalize()?;
+    let wrapper = base.join("sample wrapper.cmd");
+    let marker = base.join("ran.txt");
+    std::fs::write(
+        &wrapper,
+        b"@echo off\r\nif not \"%~1\"==\"two words\" exit /b 4\r\n>ran.txt echo accepted\r\n",
+    )?;
+    let mut req = json!({"unit_dir":base,"isolated_home":false,"params":{
+        "apply":[wrapper,"two words"],"synchronous":true
+    }});
+    assert_eq!(
+        call("exec", "apply", &req).unwrap_err().to_string(),
+        "E_EXEC_NATIVE_REQUIRED"
+    );
+    assert!(!marker.exists());
+    req["params"]["batch"] = json!(true);
+    req["params"]["apply"][1] = json!("A&B");
+    assert_eq!(
+        call("exec", "apply", &req).unwrap_err().to_string(),
+        "E_EXEC_BATCH_ARG"
+    );
+    assert!(!marker.exists());
+    req["params"]["apply"][1] = json!("two words");
+    assert_eq!(call("exec", "apply", &req)?["settled"], true);
+    assert_eq!(std::fs::read_to_string(marker)?.trim_end(), "accepted");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn exec_probes_change_only_after_the_declared_action() {

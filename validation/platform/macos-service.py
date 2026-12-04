@@ -63,6 +63,11 @@ def main():
             if os.fsencode(path) not in result.stdout:
                 raise RuntimeError('loaded plist is not the fixture')
             manifest.write_text(header)
+            path.write_bytes(plistlib.dumps({'Label': label + '.wrong', 'ProgramArguments': argv}))
+            apply(3)
+            if query().returncode != 0:
+                raise RuntimeError('foreign-anchor service was removed')
+            path.write_bytes(plistlib.dumps({'Label': label, 'ProgramArguments': argv}))
             apply(0)
             if query().returncode == 0:
                 raise RuntimeError('owned service was not removed')

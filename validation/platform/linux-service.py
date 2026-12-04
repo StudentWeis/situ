@@ -28,7 +28,9 @@ def main():
         app = repo / 'app'
         app.mkdir(parents=True)
         (repo / 'situ.toml').write_text(f"repo_id='{repo_id}'\n[units]\napp='app'\n")
-        (app / 'unit.toml').write_text(f"[unit]\nname='app'\n[[effects]]\nname='activate'\neffector='systemd-user'\n[effects.params]\nname='{name}'\npath='{unit}'\n")
+        manifest = app / 'unit.toml'
+        header = "[unit]\nname='app'\n"
+        manifest.write_text(header + f"[[effects]]\nname='activate'\neffector='systemd-user'\non_remove='prune'\n[effects.params]\nname='{name}'\npath='{unit}'\n")
         cli = [binary, '--repo', repo, '--state-dir', Path(tmp) / 'state', '--json']
         text = '[Unit]\nDescription=Disposable acceptance\nX-Situ-Origin={}\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\nRemainAfterExit=yes\n'
         with unit.open('x') as f:
@@ -51,6 +53,17 @@ def main():
             active = run(*state).stdout.strip()
             if r.returncode or active != 'active':
                 raise RuntimeError('owned service failed to converge', active, r.stdout, r.stderr)
+            manifest.write_text(header)
+            unit.write_text(text.format('not-the-owner'))
+            run('systemctl', '--user', 'daemon-reload').check_returncode()
+            foreign_prune = run(*cli, 'apply')
+            if foreign_prune.returncode != 3 or run(*state).stdout.strip() != 'active':
+                raise RuntimeError('foreign-origin service was stopped or did not block cleanup', foreign_prune.stdout, foreign_prune.stderr)
+            unit.write_text(text.format(repo_id))
+            run('systemctl', '--user', 'daemon-reload').check_returncode()
+            pruned = run(*cli, 'apply')
+            if pruned.returncode or run(*state).stdout.strip() != 'inactive':
+                raise RuntimeError('owned service failed to withdraw on prune', pruned.stdout, pruned.stderr)
         finally:
             try:
                 run('systemctl', '--user', 'stop', name).check_returncode()
