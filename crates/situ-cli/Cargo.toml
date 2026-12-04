@@ -1,0 +1,37 @@
+[package]
+name = "situ-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
+readme.workspace = true
+
+[[bin]]
+name = "situ"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = "1"
+glob = "0.3"
+rayon = "1"
+walkdir = "2"
+tempfile = "3"
+situ-lua = { path = "../situ-lua" }
+situ-pack = { path = "../situ-pack" }
+situ-plugins = { path = "../situ-plugins" }
+situ-protocol = { path = "../situ-protocol" }
+situ-core = { path = "../situ-core" }
+situ-pal = { path = "../situ-pal" }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+toml_edit = { version = "0.25", features = ["serde"] }
+anyhow = "1"
+schemars = "1"
+
+[lints]
+workspace = true

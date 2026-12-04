@@ -1,0 +1,293 @@
+#![cfg(unix)]
+use serde_json::Value;
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::Command,
+};
+struct Site {
+    _temp: tempfile::TempDir,
+    repo: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
+}
+impl Site {
+    fn new() -> Self {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        let home = root.join("home");
+        fs::create_dir_all(repo.join("u")).unwrap();
+        fs::create_dir(&home).unwrap();
+        fs::write(repo.join("situ.toml"), "repo_id='demo'\n[units]\nu='u'\n").unwrap();
+        fs::write(repo.join("u/src"), "initial\n").unwrap();
+        let s = Self {
+            _temp: t,
+            repo,
+            home,
+            state: root.join("state"),
+        };
+        s.resources("file", "${home}/config");
+        s
+    }
+    fn resources(&self, kind: &str, target: &str) {
+        fs::write(
+            self.repo.join("u/unit.toml"),
+            format!(
+                "[unit]\nname='u'\n[[resources]]\ntype='{kind}'\nsource='src'\ntarget='{target}'\n"
+            ),
+        )
+        .unwrap();
+    }
+    fn run(&self, repo: &Path, args: &[&str], code: i32) -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_situ"))
+            .arg("--repo")
+            .arg(repo)
+            .arg("--home")
+            .arg(&self.home)
+            .arg("--state-dir")
+            .arg(&self.state)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+#[test]
+fn apply_binds_plan_and_does_not_rewrite_converged_files() {
+    let s = Site::new();
+    let plan = s.run(&s.repo, &["plan"], 0);
+    assert!(!s.state.exists());
+    fs::write(s.repo.join("u/src"), "changed\n").unwrap();
+    s.run(
+        &s.repo,
+        &[
+            "apply",
+            "--expect-plan",
+            plan["plan_digest"].as_str().unwrap(),
+        ],
+        3,
+    );
+    let p = s.home.join("config");
+    assert!(!p.exists());
+    s.run(&s.repo, &["apply"], 0);
+    assert_eq!(fs::read(&p).unwrap(), b"changed\n");
+    let inode = p.metadata().unwrap().ino();
+    s.run(&s.repo, &["apply"], 0);
+    assert_eq!(inode, p.metadata().unwrap().ino());
+    let ledger = s.state.join("situ/repos/demo.json");
+    assert_eq!(
+        ledger.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let before = fs::read(&ledger).unwrap();
+    fs::write(&p, "mine").unwrap();
+    s.run(&s.repo, &["apply"], 3);
+    assert_eq!(fs::read(&p).unwrap(), b"mine");
+    assert_eq!(before, fs::read(&ledger).unwrap())
+}
+#[test]
+fn another_writer_cannot_take_existing_claim() {
+    let s = Site::new();
+    s.run(&s.repo, &["apply"], 0);
+    let other = s.repo.with_file_name("other");
+    fs::create_dir_all(other.join("u")).unwrap();
+    for f in ["situ.toml", "u/unit.toml", "u/src"] {
+        fs::copy(s.repo.join(f), other.join(f)).unwrap();
+    }
+    assert_eq!(s.run(&other, &["apply"], 3)["code"], "E_WORKTREE_MISMATCH");
+    fs::write(other.join("situ.toml"), "repo_id='other'\n[units]\nu='u'\n").unwrap();
+    assert_eq!(s.run(&other, &["apply"], 3)["code"], "E_OWNER_CONFLICT");
+}
+#[test]
+fn isolation_follows_parents_not_leaf_links() {
+    let s = Site::new();
+    symlink(&s.repo, s.home.join("escape")).unwrap();
+    s.resources("file", "${home}/escape/out");
+    assert_eq!(
+        s.run(&s.repo, &["apply"], 3)["code"],
+        "E_ISOLATED_WRITE_ESCAPE"
+    );
+    assert!(!s.repo.join("out").exists());
+    s.resources("link", "${home}/config");
+    s.run(&s.repo, &["apply"], 0);
+    assert_eq!(
+        fs::read_link(s.home.join("config")).unwrap(),
+        s.repo.join("u/src")
+    );
+    s.run(&s.repo, &["status"], 0);
+}
+#[test]
+fn recursive_glob_prunes_only_unchanged_links() {
+    let s = Site::new();
+    let sub = s.repo.join("u/srcdir/sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("one.ini"), "1").unwrap();
+    fs::write(sub.join("two.ini"), "2").unwrap();
+    fs::write(s.repo.join("u/unit.toml"),"[unit]\nname='u'\n[[resources]]\ntype='link'\nsource_glob='srcdir/**/*.ini'\ntarget_dir='${home}/links'\non_remove='prune'\n").unwrap();
+    s.run(&s.repo, &["apply"], 0);
+    let link = s.home.join("links/sub/one.ini");
+    assert_eq!(fs::read_link(&link).unwrap(), sub.join("one.ini"));
+    fs::remove_file(sub.join("one.ini")).unwrap();
+    s.run(&s.repo, &["apply"], 0);
+    assert!(fs::symlink_metadata(link).is_err());
+    assert!(s.home.join("links/sub/two.ini").is_symlink());
+}
+#[test]
+fn disabling_feature_prunes_only_its_resource() {
+    let s = Site::new();
+    fs::write(
+        s.repo.join("situ.toml"),
+        "repo_id='demo'\n[features]\nrequired=['base']\noptional=['extra']\n[units]\nu='u'\n",
+    )
+    .unwrap();
+    fs::write(s.repo.join("u/unit.toml"),"[unit]\nname='u'\n[[resources]]\ntype='file'\nsource='src'\ntarget='${home}/main'\n[[resources]]\ntype='link'\nsource='src'\ntarget='${home}/optional'\nwhen={feature='extra'}\non_remove='prune'\n").unwrap();
+    s.run(&s.repo, &["feature", "enable", "extra"], 0);
+    s.run(&s.repo, &["apply"], 0);
+    assert!(s.home.join("optional").is_symlink());
+    s.run(&s.repo, &["feature", "disable", "base"], 3);
+    s.run(&s.repo, &["feature", "disable", "extra"], 0);
+    s.run(&s.repo, &["apply"], 0);
+    assert!(!s.home.join("optional").is_symlink());
+    assert_eq!(fs::read(s.home.join("main")).unwrap(), b"initial\n");
+}
+#[test]
+fn shared_jsonc_binds_managed_atoms_not_application_state() {
+    let s = Site::new();
+    fs::write(s.home.join("app.lock"), "").unwrap();
+    let p = s.home.join("settings.jsonc");
+    fs::write(&p, "{\n // ui comment\n \"recent\": 1,\n}\n").unwrap();
+    let res = "[[resources]]\ntype='patch'\nformat='jsonc'\ntarget='${home}/settings.jsonc'\nlock_strategy={file='${home}/app.lock'}\non_remove='prune'\n";
+    let first = format!("[unit]\nname='u'\n{res}[resources.set]\nlang='en'\n");
+    let file = s.repo.join("u/unit.toml");
+    fs::write(
+        &file,
+        format!("{first}{res}[resources.set]\nfont.size=12\n"),
+    )
+    .unwrap();
+    let plan = s.run(&s.repo, &["plan"], 0);
+    fs::write(&p, "{\n // ui comment\n \"recent\": 84,\n}\n").unwrap();
+    let f = fs::File::open(s.home.join("app.lock")).unwrap();
+    f.try_lock().unwrap();
+    assert_eq!(s.run(&s.repo, &["apply"], 3)["code"], "E_SHARED_LOCK_BUSY");
+    assert!(!s.state.join("situ/repos/demo.json").exists());
+    drop(f);
+    s.run(
+        &s.repo,
+        &[
+            "apply",
+            "--expect-plan",
+            plan["plan_digest"].as_str().unwrap(),
+        ],
+        0,
+    );
+    let text = fs::read_to_string(&p).unwrap();
+    for needle in ["// ui comment", "\"recent\": 84", "\"lang\"", "\"size\""] {
+        assert!(text.contains(needle), "{text}")
+    }
+    fs::write(&file, first).unwrap();
+    s.run(&s.repo, &["apply"], 0);
+    let text = fs::read_to_string(&p).unwrap();
+    assert!(!text.contains("size"));
+    assert!(text.contains("\"recent\": 84"));
+    fs::write(&p, text.replace("\"en\"", "\"fr\"")).unwrap();
+    s.run(&s.repo, &["apply"], 3);
+    assert!(fs::read_to_string(p).unwrap().contains("\"fr\""));
+}
+#[test]
+fn block_preserves_bom_eol_and_prunes_only_its_lines() {
+    let s = Site::new();
+    let p = s.home.join("rc");
+    fs::write(&p, "\u{feff}mine\r\n").unwrap();
+    fs::write(s.home.join("rc.lock"), "").unwrap();
+    let unit = s.repo.join("u/unit.toml");
+    let block = "[unit]\nname='u'\n[[resources]]\ntype='block'\ntarget='${home}/rc'\nmarker='aliases'\nsource='src'\non_remove='prune'\n";
+    fs::write(&unit, block).unwrap();
+    assert_eq!(
+        s.run(&s.repo, &["apply"], 3)["code"],
+        "E_SHARED_LOCK_REQUIRED"
+    );
+    fs::write(
+        &unit,
+        format!("{block}lock_strategy={{file='${{home}}/rc.lock'}}\n"),
+    )
+    .unwrap();
+    s.run(&s.repo, &["apply"], 0);
+    assert_eq!(
+        fs::read_to_string(&p).unwrap(),
+        "\u{feff}mine\r\n# >>> aliases\r\ninitial\r\n# <<< aliases\r\n"
+    );
+    fs::write(&unit, "[unit]\nname='u'\n").unwrap();
+    s.run(&s.repo, &["apply"], 0);
+    assert_eq!(fs::read_to_string(&p).unwrap(), "\u{feff}mine\r\n");
+}
+#[test]
+fn pull_binds_all_drift_and_respects_linked_gitdir() {
+    let s = Site::new();
+    let unit = s.repo.join("u/unit.toml");
+    let before = "[unit]\nname='u'\n[[resources]]\ntype='patch'\ndirection='two_way'\ntarget='${home}/settings.toml'\nlock_strategy={file='${home}/app.lock'}\nformat='toml'\n[resources.set]\nzoom = 12 # preferred\nwidth = 400\n";
+    fs::write(&unit, before).unwrap();
+    fs::write(s.home.join("app.lock"), "").unwrap();
+    s.run(&s.repo, &["apply"], 0);
+    let ledger = s.state.join("situ/repos/demo.json");
+    let saved = fs::read(&ledger).unwrap();
+    let p = s.home.join("settings.toml");
+    fs::write(&p, "zoom=16\nwidth=400\nother='unmanaged'\n").unwrap();
+    let preview = s.run(&s.repo, &["watch", "u", "--once", "--json-events"], 0);
+    assert!(
+        preview["suggested_argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "--expect-plan")
+    );
+    assert_eq!(fs::read(&ledger).unwrap(), saved);
+    fs::write(&p, "zoom=16\nwidth=500\nother='unmanaged'\n").unwrap();
+    assert_eq!(
+        s.run(
+            &s.repo,
+            &[
+                "pull",
+                "u",
+                "--only-drift",
+                "--expect-plan",
+                preview["plan_digest"].as_str().unwrap()
+            ],
+            3
+        )["code"],
+        "E_PLAN_CHANGED"
+    );
+    let gd = s.repo.with_file_name("worktree-gitdir");
+    fs::create_dir_all(gd.join("rebase-merge")).unwrap();
+    fs::write(s.repo.join(".git"), "gitdir: ../worktree-gitdir\n").unwrap();
+    assert_eq!(
+        s.run(&s.repo, &["pull", "u", "--only-drift"], 3)["code"],
+        "E_GIT_BUSY"
+    );
+    assert_eq!(fs::read_to_string(&unit).unwrap(), before);
+    assert_eq!(fs::read(&ledger).unwrap(), saved);
+    fs::remove_dir(gd.join("rebase-merge")).unwrap();
+    s.run(&s.repo, &["pull", "u", "--only-drift"], 0);
+    let after = fs::read_to_string(unit).unwrap();
+    assert!(after.contains("zoom = 16 # preferred"));
+    assert!(after.contains("width = 500"));
+    assert!(!after.contains("unmanaged"));
+    s.run(&s.repo, &["status"], 0);
+}
+#[test]
+fn update_does_not_break_hardlinks() {
+    let s = Site::new();
+    s.run(&s.repo, &["apply"], 0);
+    fs::hard_link(s.home.join("config"), s.home.join("alias")).unwrap();
+    fs::write(s.repo.join("u/src"), "new").unwrap();
+    assert_eq!(s.run(&s.repo, &["apply"], 3)["code"], "E_TARGET_HARDLINK");
+    assert_eq!(fs::read(s.home.join("alias")).unwrap(), b"initial\n");
+}

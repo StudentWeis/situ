@@ -1,0 +1,38 @@
+[package]
+name = "situ-pal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process", "fs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+unicode-normalization = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+file-id = "0.2"
+known-folders = "1.4"
+dunce = "1"
+winapi-util = "0.1"
+windows-permissions = "0.2.4"
+winapi = { version = "0.3.9", features = ["winbase", "winnt"] }
+process-wrap = { version = "9", default-features = false, features = ["tokio1", "kill-on-drop", "job-object"] }
+
+tokio = { version = "1", features = ["rt", "time", "process", "io-util", "macros"] }
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_lifetimes = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
