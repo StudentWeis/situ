@@ -299,7 +299,9 @@ pub(in super::super) fn preflight(
                         schema::validate(schema, &j.params, &j.dir)?;
                     }
                     j.input_hash = hash(&json!([j.params, j.plugin]));
-                    if caps["requires_elevation"] == true || j.params["elevate"] == true {
+                    if (caps["requires_elevation"] == true && !store::machine(&j, e))
+                        || j.params["elevate"] == true
+                    {
                         return Err(err("E_ELEVATION_REQUIRED", &j.dir));
                     }
                     j.claims = resolve_claims(&j, e, &desc)?;
@@ -357,7 +359,11 @@ pub(in super::super) fn preflight(
                                             ) => {}
                                 _ => return Err(err("E_STORE_CONCURRENCY", &j.dir)),
                             };
-                            store::inspect(&mut j, &h, l)?;
+                            if store::machine(&j, e) {
+                                store::inspect_machine(&mut j, l)?;
+                            } else {
+                                store::inspect(&mut j, &h, l)?;
+                            }
                         }
                         Task::Effect {
                             policy, version, ..

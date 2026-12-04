@@ -19,6 +19,7 @@ use windows_sys::Win32::{
 };
 #[path = "windows/policy.rs"]
 mod policy;
+pub(super) use policy::registry_permissions;
 pub(super) fn same_pin(a: &std::fs::File, b: &std::fs::File) -> io::Result<bool> {
     Ok(policy::file_id(a)? == policy::file_id(b)?)
 }

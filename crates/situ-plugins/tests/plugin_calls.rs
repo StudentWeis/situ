@@ -31,6 +31,27 @@ fn batch_observes_types_preconditions_and_stops_after_drift() {
     assert_eq!(x["items"][0]["outcome"], "committed");
 }
 #[test]
+fn machine_store_never_uses_ambient_authority_for_apply() {
+    let home = tempdir().unwrap();
+    // An empty batch tests dispatch without risking a native write on regression.
+    let mut r = json!({"home":home.path(),"isolated_home":false,"params":{"path":"HKLM\\Software\\SituFixture"},"items":[]});
+    assert_eq!(
+        call("win-reg", "apply_batch", &r).unwrap_err().to_string(),
+        "E_ELEVATION_REQUIRED"
+    );
+    r["isolated_home"] = json!(true);
+    r["items"] = json!([{"key":"owned","op_id":"first","expected":null,"value":{"type":"reg_dword","value":42}}]);
+    assert_eq!(
+        call("win-reg", "apply_batch", &r).unwrap()["items"][0]["outcome"],
+        "committed"
+    );
+    assert_eq!(
+        call("win-reg", "read_batch", &r).unwrap()["items"][0]["value"]["value"],
+        42
+    );
+}
+
+#[test]
 fn malformed_later_intent_does_not_commit_an_earlier_key() {
     let home = tempdir().unwrap();
     let req = json!({"home":home.path(),"isolated_home":true,"params":{"domain":"test.preferences"},"items":[{"key":"ok","expected":null,"op_id":"first","value":{"type":"bool","value":true}},{"key":"bad","op_id":"second","value":null}]});
