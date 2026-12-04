@@ -260,6 +260,7 @@ impl PullPlan {
                     let op = &g.atoms[&k];
                     let target_path = p.clone();
                     let claims = ledger.shared.entry(p).or_insert_with(|| Claims {
+                        elevate: g.elevate,
                         format: g.format,
                         lock: g.lock.clone(),
                         atoms: BTreeMap::new(),

@@ -402,7 +402,7 @@ fn locked_directory_allows_child_rename_but_not_a_second_worker() -> io::Result<
     result
 }
 
-fn file_id(f: &File) -> io::Result<(u64, [u8; 16])> {
+pub(super) fn file_id(f: &File) -> io::Result<(u64, [u8; 16])> {
     let mut id = FILE_ID_INFO::default();
     ok(unsafe {
         GetFileInformationByHandleEx(

@@ -144,39 +144,47 @@ fn peer(s: &UnixStream) -> io::Result<(u32, i32)> {
     Ok((uid, pid))
 }
 pub(super) fn verify_app(s: &mut UnixStream, uid: u32, pid: i32) -> io::Result<()> {
-    if peer(s)? != (uid, pid) || std::env::current_exe()? != std::path::Path::new(WORKER) {
-        return Err(denied());
+    if peer(s).map_err(crate::at("caller_socket_credentials"))? != (uid, pid) {
+        return Err(crate::at("caller_identity")(denied()));
     }
-    installation()?;
-    // sudo may insert a monitor. Walk as root and report the actual launch under
-    // the authenticated parent; unprivileged proc_pidinfo on root may be denied.
+    if std::env::current_exe().map_err(crate::at("worker_image"))? != std::path::Path::new(WORKER) {
+        return Err(crate::at("worker_image")(denied()));
+    }
+    installation().map_err(crate::at("worker_installation"))?;
+    // sudo may insert a monitor. The ancestry check needs only PID and PPID;
+    // full BSD process information is not always available for system processes.
     let mut child = std::process::id();
     for _ in 0..8 {
-        let mut info = MaybeUninit::<libc::proc_bsdinfo>::uninit();
-        let n = size_of::<libc::proc_bsdinfo>() as i32;
-        if unsafe {
+        let mut info = MaybeUninit::<libc::proc_bsdshortinfo>::uninit();
+        let n = size_of::<libc::proc_bsdshortinfo>() as i32;
+        let count = unsafe {
             libc::proc_pidinfo(
                 child as i32,
-                libc::PROC_PIDTBSDINFO,
+                libc::PROC_PIDT_SHORTBSDINFO,
                 0,
                 info.as_mut_ptr().cast(),
                 n,
             )
-        } != n
-        {
-            return Err(denied());
+        };
+        if count <= 0 {
+            return Err(crate::at("launcher_process_info")(
+                io::Error::last_os_error(),
+            ));
+        }
+        if count != n {
+            return Err(crate::at("launcher_process_info_size")(denied()));
         }
         let info = unsafe { info.assume_init() };
-        if info.pbi_pid != child || info.pbi_ppid <= 1 {
-            return Err(denied());
+        if info.pbsi_pid != child || info.pbsi_ppid <= 1 {
+            return Err(crate::at("launcher_ancestry")(denied()));
         }
-        if info.pbi_ppid == pid as u32 {
+        if info.pbsi_ppid == pid as u32 {
             s.write_all(&std::process::id().to_be_bytes())?;
             return s.write_all(&child.to_be_bytes());
         }
-        child = info.pbi_ppid;
+        child = info.pbsi_ppid;
     }
-    Err(denied())
+    Err(crate::at("launcher_ancestry")(denied()))
 }
 pub(super) fn verify_worker(s: &mut UnixStream, launcher: u32) -> io::Result<bool> {
     let (uid, pid) = peer(s)?;

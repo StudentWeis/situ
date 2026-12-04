@@ -44,6 +44,45 @@ fn publication_sets_protected_full_control_for_only_the_approved_sids() -> io::R
 }
 
 #[test]
+fn denied_claim_keeps_its_full_identity_across_hard_links() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("protected");
+    let alias = dir.path().join("alias");
+    drop(File::create_new(&path)?);
+    std::fs::hard_link(&path, &alias)?;
+    let (expected, links) = situ_pal::file_identity(&path)?;
+    assert_eq!(links, 2);
+    let mut file = File::options()
+        .access_mode(READ_CONTROL | WRITE_DAC)
+        .open(&path)?;
+    let old = wrappers::GetSecurityInfo(&file, SE_FILE_OBJECT, Info::Dacl)?;
+    let denied: LocalBox<SecurityDescriptor> = "D:P(D;;FA;;;WD)".parse()?;
+    let mut set_acl = |sd: &SecurityDescriptor| {
+        wrappers::SetSecurityInfo(
+            &mut file,
+            SE_FILE_OBJECT,
+            Info::Dacl | Info::ProtectedDacl,
+            None,
+            None,
+            Some(wrappers::GetSecurityDescriptorDacl(sd)?.unwrap()),
+            None,
+        )
+    };
+    set_acl(&denied)?;
+    let direct = situ_pal::file_identity(&path);
+    let claims = [
+        situ_pal::claim_identity(&path),
+        situ_pal::claim_identity(&alias),
+    ];
+    set_acl(&old)?;
+    assert_eq!(direct.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    for claim in claims {
+        assert_eq!(claim?, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn protected_acl_is_not_enough() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("fixture");

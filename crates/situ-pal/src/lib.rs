@@ -7,6 +7,8 @@ use std::{
 use std::{fs::Permissions, io::Write};
 #[cfg(unix)]
 use tempfile::NamedTempFile;
+#[cfg(windows)]
+mod claim_identity;
 pub mod process;
 #[cfg(windows)]
 mod windows;
@@ -54,13 +56,20 @@ pub fn entry(path: &Path) -> io::Result<PathBuf> {
         // recovers existing component spelling on case-insensitive volumes.
         let existing = match fs::symlink_metadata(&entry) {
             Ok(m) if m.is_symlink() || m.is_file() || m.is_dir() => {
-                let fd = open(
+                match open(
                     &entry,
                     OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::SYMLINK,
                     Mode::empty(),
-                )?;
-                let name = rustix::fs::getpath(fd)?;
-                PathBuf::from(OsStr::from_bytes(name.as_bytes()))
+                ) {
+                    Ok(fd) => {
+                        let name = rustix::fs::getpath(fd)?;
+                        PathBuf::from(OsStr::from_bytes(name.as_bytes()))
+                    }
+                    Err(rustix::io::Errno::ACCESS) if m.is_file() => {
+                        private_entry_spelling(&entry, &m)?
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
             Ok(_) => entry,
             Err(e) if e.kind() == io::ErrorKind::NotFound => entry,
@@ -73,6 +82,32 @@ pub fn entry(path: &Path) -> io::Result<PathBuf> {
     }
     #[cfg(not(target_os = "macos"))]
     Ok(entry)
+}
+
+// Recover the kernel's entry spelling from its readable parent, without granting
+// content access. For a multiply linked inode only an exact name is conclusive.
+#[cfg(target_os = "macos")]
+fn private_entry_spelling(path: &Path, metadata: &fs::Metadata) -> io::Result<PathBuf> {
+    use std::os::unix::fs::{DirEntryExt, MetadataExt};
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing parent"))?;
+    for item in fs::read_dir(parent)? {
+        let item = item?;
+        if item.ino() == metadata.ino()
+            && (metadata.nlink() == 1 || Some(item.file_name().as_os_str()) == path.file_name())
+        {
+            let candidate = item.path();
+            let current = fs::symlink_metadata(&candidate)?;
+            if current.is_file()
+                && (current.dev(), current.ino(), current.nlink())
+                    == (metadata.dev(), metadata.ino(), metadata.nlink())
+            {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(io::Error::other("cannot establish private entry spelling"))
 }
 
 pub fn publish(
@@ -177,6 +212,16 @@ fn replaceable(path: &Path) -> io::Result<(u64, u128)> {
 
 pub fn publish_private(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     publish(path, bytes, replace, None)
+}
+
+/// Physical identity for read-only alias comparison. Does not authorize publication.
+pub fn claim_identity(path: &Path) -> io::Result<(u64, u128)> {
+    match file_identity(path) {
+        Ok((id, _)) => Ok(id),
+        #[cfg(windows)]
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => claim_identity::from_parent(path),
+        Err(e) => Err(e),
+    }
 }
 
 /// Identity and link count of a regular file. Fail closed on reparse points and

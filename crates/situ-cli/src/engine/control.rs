@@ -227,7 +227,7 @@ pub(super) fn physical_claims(
         for p in paths {
             if metadata(&p)?.is_some_and(|m| m.is_file())
                 && seen
-                    .insert(disk(situ_pal::file_identity(&p), &p)?.0, p.clone())
+                    .insert(disk(situ_pal::claim_identity(&p), &p)?, p.clone())
                     .is_some()
             {
                 return Err(err("E_OWNER_CONFLICT", &p));

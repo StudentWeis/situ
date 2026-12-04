@@ -3,6 +3,10 @@
 //! configure privileged consumers to execute or interpret these data files.
 //! All writers of this directory must participate in the worker lock. A socket
 //! failure after dispatch requires reinspection; it does not imply rollback.
+//! A private JSON, JSONC or TOML patch names up to 32 disjoint field paths in one
+//! existing document (128 KiB maximum). Each field has its own expected digest.
+//! Readiness checks all preimages before any dispatch; publication reads the
+//! pinned file again, preserves unrelated fields, and checks the full preimage.
 
 //! Linux: install the non-setuid worker at `/usr/bin/situ-elevation-worker`.
 //! macOS: install it at `/private/etc/situ/bin/situ-elevation-worker`; the
@@ -34,6 +38,17 @@ mod plan;
 /// A single flat data target. Create requires absence; replace requires a
 /// private regular file with the exact approved digest. Neither follows links.
 pub enum Operation {
+    /// Change only the approved fields in an existing private document.
+    PatchPrivateFields {
+        path: PathBuf,
+        format: FieldFormat,
+        fields: Vec<JsonField>,
+    },
+    /// Edit only explicitly marked regions of an existing private text document.
+    PatchPrivateBlocks {
+        path: PathBuf,
+        blocks: Vec<TextBlock>,
+    },
     CreatePrivateFile {
         path: PathBuf,
         bytes: Vec<u8>,
@@ -46,6 +61,43 @@ pub enum Operation {
     InspectPrivateFile {
         path: PathBuf,
     },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextBlock {
+    pub prefix: String,
+    pub marker: String,
+    pub expected: [u8; 32],
+    pub change: BlockChange,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum BlockChange {
+    Set(String),
+    Remove,
+}
+
+#[derive(Clone, Copy)]
+pub enum FieldFormat {
+    Json,
+    Jsonc,
+    Toml,
+}
+
+/// A semantic preimage, not the digest of the entire document.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JsonField {
+    pub path: Vec<String>,
+    pub expected: [u8; 32],
+    pub change: JsonChange,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum JsonChange {
+    Set(serde_json::Value),
+    Unset,
 }
 
 /// Only private, single-link regular files are attested (Unix: root, 0600).
@@ -74,7 +126,7 @@ impl std::fmt::Display for AuthStage {
 }
 impl std::error::Error for AuthStage {}
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn at(stage: &'static str) -> impl FnOnce(io::Error) -> io::Error {
     move |e| io::Error::new(e.kind(), AuthStage(stage, e.raw_os_error()))
 }

@@ -104,19 +104,35 @@ fn task(j: &Job) -> (Mode, Policy, &[String], &Option<String>) {
     };
     (*mode, *policy, watch, version)
 }
+fn watch_patterns(j: &Job, e: &Env) -> R<Vec<glob::Pattern>> {
+    task(j)
+        .2
+        .iter()
+        .map(|x| {
+            let path = j.dir.join(e.expand(x, &j.dir, 0)?);
+            let pat = path
+                .to_str()
+                .ok_or_else(|| err("E_PATH_ENCODING", &j.dir))?;
+            glob::Pattern::new(pat).map_err(|_| err("E_GLOB", &j.dir))
+        })
+        .collect()
+}
+
+fn observed(j: &Job, h: &Host<'_>, groups: &shared::Groups) -> R<BTreeMap<PathBuf, String>> {
+    let patterns = watch_patterns(j, h.e)?;
+    groups.observed_hashes(|p| patterns.iter().any(|pat| pat.matches_path(p)))
+}
+
 fn inputs(
     j: &Job,
     e: &Env,
     rows: &[Row],
     projected: &BTreeMap<PathBuf, String>,
 ) -> R<(String, Value)> {
-    let (_, _, watch, version) = task(j);
+    let (_, _, _, version) = task(j);
     let mut paths = BTreeMap::<PathBuf, String>::new();
-    for x in watch {
-        let pat = j.dir.join(e.expand(x, &j.dir, 0)?);
-        let pat = pat.to_str().ok_or_else(|| err("E_PATH_ENCODING", &j.dir))?;
-        let matcher = glob::Pattern::new(pat).map_err(|_| err("E_GLOB", &j.dir))?;
-        let matches = glob::glob(pat).map_err(|_| err("E_GLOB", &j.dir))?;
+    for matcher in watch_patterns(j, e)? {
+        let matches = glob::glob(matcher.as_str()).map_err(|_| err("E_GLOB", &j.dir))?;
         for p in matches {
             let p = p.map_err(|_| err("E_WATCH_INPUT", &j.dir))?;
             if !p.is_file() {
@@ -311,7 +327,7 @@ fn complete(j: &Job, ack: bool, receipt: Value) -> State {
 }
 pub(super) fn commit(j: &Job, h: &Host<'_>, l: &mut Ledger, groups: &shared::Groups) -> R<()> {
     let state = l.live.runtime.get(&j.id);
-    let (decision, _, input, mut req) = view(j, h, state, &[], &groups.observed_hashes()?)?;
+    let (decision, _, input, mut req) = view(j, h, state, &[], &observed(j, h, groups)?)?;
     if input != j.input_hash {
         return Err(err("E_PLAN_CHANGED", &j.dir));
     }
@@ -411,7 +427,7 @@ pub(super) fn commit(j: &Job, h: &Host<'_>, l: &mut Ledger, groups: &shared::Gro
         h,
         l.live.runtime.get(&j.id),
         &[],
-        &groups.observed_hashes()?,
+        &observed(j, h, groups)?,
     )?;
     if !matches!(d, "record" | "acknowledge") || input != j.input_hash {
         return Err(err("E_EFFECT_NOT_CONVERGED", &j.dir));

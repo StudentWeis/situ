@@ -1,4 +1,4 @@
-mod document;
+use situ_core::document::{self, Format, Selector, fingerprint};
 mod lists;
 mod ownership;
 use lists::{List, Origin};
@@ -16,6 +16,8 @@ pub(super) enum Declaration {
 pub(super) struct Fragment {
     #[serde(rename = "type")]
     kind: FragmentKind,
+    #[serde(default)]
+    elevate: bool,
     target: paths::Target,
     lock_strategy: Option<Lock>,
     direction: Option<Direction>,
@@ -59,70 +61,6 @@ enum FragmentKind {
 struct Lock {
     file: String,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Format {
-    Text,
-    Json,
-    Jsonc,
-    Toml,
-}
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Selector {
-    Block {
-        prefix: String,
-        marker: String,
-    },
-    Field(Vec<String>),
-    Member {
-        path: Vec<String>,
-        hash: String,
-    },
-    Keyed {
-        path: Vec<String>,
-        key: String,
-        id: String,
-        field: Vec<String>,
-    },
-}
-impl Selector {
-    fn path(&self) -> Option<&[String]> {
-        match self {
-            Self::Field(p) | Self::Member { path: p, .. } | Self::Keyed { path: p, .. } => Some(p),
-            Self::Block { .. } => None,
-        }
-    }
-    fn same_entry(&self, other: &Self) -> bool {
-        matches!((self,other),(Self::Keyed{path:a,key:b,id:c,..},Self::Keyed{path:x,key:y,id:z,..}) if (a,b,c)==(x,y,z))
-    }
-    fn overlaps(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Field(a), Self::Field(b)) => a.starts_with(b) || b.starts_with(a),
-            (Self::Block { marker: a, .. }, Self::Block { marker: b, .. }) => a == b,
-            (Self::Member { path: a, hash: x }, Self::Member { path: b, hash: y }) if a == b => {
-                x == y
-            }
-            (
-                Self::Keyed {
-                    path: a,
-                    key: k,
-                    id: x,
-                    field: f,
-                },
-                Self::Keyed {
-                    path: b,
-                    key: l,
-                    id: y,
-                    field: g,
-                },
-            ) if a == b => k != l || (x == y && (f.starts_with(g) || g.starts_with(f))),
-            _ => match (self.path(), other.path()) {
-                (Some(a), Some(b)) => a.starts_with(b) || b.starts_with(a),
-                _ => true,
-            },
-        }
-    }
-}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Owner {
@@ -136,6 +74,8 @@ pub(super) struct Owner {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Claims {
+    #[serde(default)]
+    elevate: bool,
     format: Format,
     pub(super) lock: PathBuf,
     atoms: BTreeMap<String, Owner>,
@@ -167,6 +107,7 @@ struct Op {
 }
 #[derive(Serialize)]
 pub(super) struct Group {
+    elevate: bool,
     format: Format,
     lock: PathBuf,
     atoms: BTreeMap<String, Op>,
@@ -179,9 +120,6 @@ fn validate_key(v: &[String], p: &Path) -> R<()> {
     } else {
         Ok(())
     }
-}
-fn fingerprint(v: &Option<Value>) -> String {
-    digest(json!([v.is_some(), v]).to_string().as_bytes())
 }
 fn physical(p: &Path) -> R<Option<((u64, u128), u64)>> {
     match metadata(p)? {
@@ -233,6 +171,17 @@ fn flatten(
     out.push((Selector::Field(path), Some(v)))
 }
 impl Fragment {
+    fn private_document(&self) -> bool {
+        match self.kind {
+            FragmentKind::Patch => {
+                matches!(
+                    self.format,
+                    Some(Format::Json | Format::Jsonc | Format::Toml)
+                ) && self.lists.is_empty()
+            }
+            FragmentKind::Block => self.legacy_markers.is_empty() && self.adopt_lines.is_empty(),
+        }
+    }
     pub(super) fn static_error(&self) -> Option<&'static str> {
         if self
             .lock_strategy
@@ -240,6 +189,11 @@ impl Fragment {
             .is_none_or(|l| l.file.is_empty())
         {
             return Some("E_SHARED_LOCK_REQUIRED");
+        }
+        if self.elevate
+            && (!self.private_document() || matches!(self.direction, Some(Direction::TwoWay)))
+        {
+            return Some("E_ELEVATION_REQUIRED");
         }
         if let Some(e) = self.lists.iter().find_map(List::static_error) {
             return Some(e);
@@ -316,6 +270,12 @@ impl Fragment {
                 .get(p)
                 .is_some_and(|c| c.atoms.values().any(|a| a.unit == unit))
         })?;
+        if self.elevate {
+            if env.isolated || pull.is_some() || !self.private_document() {
+                return Err(err("E_ELEVATION_REQUIRED", &p));
+            }
+            worker_path(&p)?;
+        }
         let lock = env.path(
             &self
                 .lock_strategy
@@ -426,11 +386,12 @@ impl Fragment {
             }
         };
         let group = groups.0.entry(p.clone()).or_insert_with(|| Group {
+            elevate: self.elevate,
             format,
             lock: lock.clone(),
             atoms: BTreeMap::new(),
         });
-        if group.format != format || group.lock != lock {
+        if group.format != format || group.lock != lock || group.elevate != self.elevate {
             return Err(err("E_OWNER_CONFLICT", &p));
         }
         for (selector, value) in defs {
@@ -448,6 +409,7 @@ impl Fragment {
             let old = ledger.shared.get(&p);
             if let Some(old) = old
                 && (old.lock != lock
+                    || old.elevate != self.elevate
                     || old.format != format
                     || old.atoms.iter().any(|(k, a)| {
                         selector.overlaps(&a.selector) && (k != &key || a.unit != unit)
@@ -522,6 +484,7 @@ impl Groups {
                     continue;
                 }
                 let g = self.0.entry(p.clone()).or_insert_with(|| Group {
+                    elevate: c.elevate,
                     format: c.format,
                     lock: c.lock.clone(),
                     atoms: BTreeMap::new(),
@@ -601,6 +564,33 @@ impl Groups {
         }
         for (p, g) in &mut self.0 {
             if g.atoms.values().all(|a| a.action == "release") {
+                continue;
+            }
+            if g.elevate {
+                if env.isolated {
+                    return Err(err("E_ELEVATION_REQUIRED", p));
+                }
+                worker_path(p)?;
+                check_lock(&g.lock)?;
+                if !metadata(p)?.is_some_and(|m| m.is_file()) {
+                    return Err(err("E_TARGET_TYPE", p));
+                }
+                for op in g.atoms.values_mut().filter(|o| o.action != "release") {
+                    if !matches!(
+                        (&op.selector, g.format),
+                        (
+                            Selector::Field(_),
+                            Format::Json | Format::Jsonc | Format::Toml
+                        ) | (Selector::Block { .. }, Format::Text)
+                    ) {
+                        return Err(err("E_ELEVATION_REQUIRED", p));
+                    }
+                    op.action = if op.withdrawn {
+                        "prune"
+                    } else {
+                        "check_privileged_fields"
+                    };
+                }
                 continue;
             }
             let text = read_doc(p)?;
@@ -711,9 +701,13 @@ impl Groups {
             })
             .collect()
     }
-    pub(super) fn observed_hashes(&self) -> R<BTreeMap<PathBuf, String>> {
+    pub(super) fn observed_hashes(
+        &self,
+        watched: impl Fn(&Path) -> bool,
+    ) -> R<BTreeMap<PathBuf, String>> {
         self.0
             .iter()
+            .filter(|(p, _)| watched(p))
             .map(|(p, g)| {
                 let doc = read_doc(p)?;
                 let mut fields = BTreeMap::new();
@@ -737,7 +731,10 @@ impl Groups {
                 }
                 std::collections::btree_map::Entry::Occupied(mut o) => {
                     let current = o.get_mut();
-                    if current.lock != g.lock || current.format != g.format {
+                    if current.elevate != g.elevate
+                        || current.lock != g.lock
+                        || current.format != g.format
+                    {
                         return Err(err("E_OWNER_CONFLICT", &p));
                     }
                     for (k, op) in g.atoms {
@@ -759,7 +756,7 @@ impl Groups {
         self.0
             .values()
             .flat_map(|g| g.atoms.values())
-            .filter(|op| matches!(op.action, "publish" | "prune"))
+            .filter(|op| matches!(op.action, "publish" | "prune" | "check_privileged_fields"))
             .map(|op| op.unit.as_str())
             .collect()
     }
@@ -801,9 +798,81 @@ impl Groups {
             })
             .collect()
     }
+    pub(super) fn privileged(&self) -> R<Vec<situ_elevation::Operation>> {
+        self.0
+            .iter()
+            .filter(|(_, g)| g.elevate && g.atoms.values().any(|a| a.action != "release"))
+            .map(|(p, g)| {
+                let expected = |op: &Op| {
+                    let absent = fingerprint(&None);
+                    blake3::Hash::from_hex(op.base.as_ref().unwrap_or(&absent))
+                        .map(|h| *h.as_bytes())
+                        .map_err(|_| err("E_LEDGER", p))
+                };
+                if g.format == Format::Text {
+                    let blocks = g
+                        .atoms
+                        .values()
+                        .filter(|a| a.action != "release")
+                        .map(|op| {
+                            let Selector::Block { prefix, marker } = &op.selector else {
+                                return Err(err("E_ELEVATION_REQUIRED", p));
+                            };
+                            Ok(situ_elevation::TextBlock {
+                                prefix: prefix.clone(),
+                                marker: marker.clone(),
+                                expected: expected(op)?,
+                                change: match &op.value {
+                                    Some(Value::String(s)) => {
+                                        situ_elevation::BlockChange::Set(s.clone())
+                                    }
+                                    None => situ_elevation::BlockChange::Remove,
+                                    _ => return Err(err("E_BLOCK_BODY", p)),
+                                },
+                            })
+                        })
+                        .collect::<R<_>>()?;
+                    return Ok(situ_elevation::Operation::PatchPrivateBlocks {
+                        path: worker_path(p)?,
+                        blocks,
+                    });
+                }
+                let fields = g
+                    .atoms
+                    .values()
+                    .filter(|a| a.action != "release")
+                    .map(|op| {
+                        let Selector::Field(path) = &op.selector else {
+                            return Err(err("E_ELEVATION_REQUIRED", p));
+                        };
+                        Ok(situ_elevation::JsonField {
+                            path: path.clone(),
+                            expected: expected(op)?,
+                            change: match &op.value {
+                                Some(v) => situ_elevation::JsonChange::Set(v.clone()),
+                                None => situ_elevation::JsonChange::Unset,
+                            },
+                        })
+                    })
+                    .collect::<R<Vec<_>>>()?;
+                Ok(situ_elevation::Operation::PatchPrivateFields {
+                    format: match g.format {
+                        Format::Json => situ_elevation::FieldFormat::Json,
+                        Format::Jsonc => situ_elevation::FieldFormat::Jsonc,
+                        Format::Toml => situ_elevation::FieldFormat::Toml,
+                        Format::Text => return Err(err("E_ELEVATION_REQUIRED", p)),
+                    },
+                    path: worker_path(p)?,
+                    fields,
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn reserve(&self, l: &mut Ledger) {
         for (p, g) in &self.0 {
             let c = l.shared.entry(p.clone()).or_insert_with(|| Claims {
+                elevate: g.elevate,
                 format: g.format,
                 lock: g.lock.clone(),
                 atoms: BTreeMap::new(),
@@ -825,12 +894,22 @@ impl Groups {
         id: &str,
         l: &mut Ledger,
         done: &mut Vec<PathBuf>,
+        mut worker: Option<&mut situ_elevation::Session>,
     ) -> R<()> {
         for (p, g) in &self.0 {
             if g.atoms.values().all(|a| a.action == "ok") {
                 continue;
             }
-            if g.atoms.values().any(|a| a.action != "release") {
+            if g.elevate && g.atoms.values().any(|a| a.action != "release") {
+                let state = worker
+                    .as_deref_mut()
+                    .ok_or_else(|| err("E_ELEVATION_REQUIRED", p))?
+                    .apply_next()
+                    .map_err(|_| err("E_ELEVATED_OUTCOME_UNKNOWN", p))?;
+                if !matches!(state, situ_elevation::FileState::PrivateFile { .. }) {
+                    return Err(err("E_VERIFY", p));
+                }
+            } else if g.atoms.values().any(|a| a.action != "release") {
                 if disk(situ_pal::entry(p), p)? != *p {
                     return Err(err("E_TARGET_CHANGED", p));
                 }
@@ -936,7 +1015,7 @@ impl Group {
     fn changes_target(&self) -> bool {
         self.atoms
             .values()
-            .any(|a| matches!(a.action, "publish" | "prune"))
+            .any(|a| matches!(a.action, "publish" | "prune" | "check_privileged_fields"))
     }
 }
 fn check_lock(p: &Path) -> R<()> {
@@ -955,4 +1034,29 @@ fn check_replace(p: &Path) -> R<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod watch_observation_tests {
+    use super::*;
+
+    #[test]
+    fn unrelated_effect_does_not_inspect_an_unwatched_document() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("inaccessible-settings");
+        // A directory in place of the document makes an accidental read fail
+        // deterministically regardless of the platform or the caller's UID.
+        fs::create_dir(&path).unwrap();
+        let groups = Groups(BTreeMap::from([(
+            path.clone(),
+            Group {
+                elevate: true,
+                format: Format::Json,
+                lock: tmp.path().join("app.lock"),
+                atoms: BTreeMap::new(),
+            },
+        )]));
+        assert!(groups.observed_hashes(|p| p != path).unwrap().is_empty());
+        assert!(groups.observed_hashes(|p| p == path).is_err());
+    }
 }

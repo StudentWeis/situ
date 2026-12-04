@@ -3,7 +3,7 @@ use std::{borrow::Cow, ops::Range};
 
 #[derive(serde::Deserialize, schemars::JsonSchema, Clone)]
 #[serde(untagged, deny_unknown_fields)]
-pub(in crate::engine::shared) enum Legacy {
+pub enum Legacy {
     Marker(String),
     Pair {
         #[serde(alias = "start")]
@@ -12,16 +12,12 @@ pub(in crate::engine::shared) enum Legacy {
     },
 }
 #[derive(Clone, Default)]
-pub(in crate::engine::shared) struct Adoption {
+pub struct Adoption {
     legacy: Vec<Legacy>,
     lines: Vec<String>,
 }
 impl Adoption {
-    pub(in crate::engine::shared) fn new(
-        legacy: Vec<Legacy>,
-        lines: Vec<String>,
-        marker: Option<&str>,
-    ) -> Result<Self> {
+    pub fn new(legacy: Vec<Legacy>, lines: Vec<String>, marker: Option<&str>) -> Result<Self> {
         let valid = |s: &str| !s.trim().is_empty() && !s.contains(['\r', '\n', '\0']);
         ensure!(
             marker.is_some() || (legacy.is_empty() && lines.is_empty()),
@@ -44,7 +40,7 @@ impl Adoption {
         );
         Ok(Self { legacy, lines })
     }
-    pub(in crate::engine::shared) fn pins(&self, local: &Option<Value>) -> bool {
+    pub fn pins(&self, local: &Option<Value>) -> bool {
         !self.lines.is_empty()
             && local
                 .as_ref()
@@ -119,11 +115,7 @@ impl Adoption {
         }
         Ok(found)
     }
-    pub(in crate::engine::shared) fn normalize<'a>(
-        &self,
-        doc: &'a str,
-        sel: &Selector,
-    ) -> Result<Cow<'a, str>> {
+    pub fn normalize<'a>(&self, doc: &'a str, sel: &Selector) -> Result<Cow<'a, str>> {
         Ok(match self.candidate(doc, sel)? {
             None => Cow::Borrowed(doc),
             Some((range, new)) => {
@@ -133,14 +125,10 @@ impl Adoption {
             }
         })
     }
-    pub(in crate::engine::shared) fn proof(
-        &self,
-        doc: &str,
-        sel: &Selector,
-    ) -> Result<Option<String>> {
+    pub fn proof(&self, doc: &str, sel: &Selector) -> Result<Option<String>> {
         Ok(self
             .candidate(doc, sel)?
-            .map(|(r, _)| crate::engine::digest(doc[r].as_bytes())))
+            .map(|(r, _)| blake3::hash(doc[r].as_bytes()).to_hex().to_string()))
     }
     pub(super) fn span(&self, doc: &str, sel: &Selector) -> Result<Option<(usize, usize)>> {
         Ok(self.candidate(doc, sel)?.map(|(r, _)| (r.start, r.end)))
