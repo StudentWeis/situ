@@ -60,7 +60,11 @@ pub(super) fn bind(j: &mut Job, s: &State, claims: &[Claim], e: &Env) -> R<()> {
 }
 pub(super) fn check_binding(j: &Job, s: &State) -> R<()> {
     let i = s.intent.as_ref().unwrap();
-    if j.action_digest != i.action_digest || j.auth_digest != i.auth_digest {
+    // A replacement cannot attest to its predecessor. An operator's digest-bound
+    // not-committed confirmation is independent evidence; changed digests force a replan.
+    if (j.action_digest != i.action_digest || j.auth_digest != i.auth_digest)
+        && s.confirmed_outcome() != Some(Outcome::NotCommitted)
+    {
         return Err(err("E_STORE_OUTCOME_UNKNOWN", &j.dir));
     }
     Ok(())
@@ -74,6 +78,14 @@ pub(super) struct Read {
 impl State {
     pub(super) fn intent_digest(&self) -> Option<String> {
         self.intent.as_ref().map(|i| hash(&json!(i)))
+    }
+    fn confirmed_outcome(&self) -> Option<Outcome> {
+        let (digest, committed) = self.confirmed.as_ref()?;
+        (self.intent_digest().as_ref() == Some(digest)).then_some(if *committed {
+            Outcome::Committed
+        } else {
+            Outcome::NotCommitted
+        })
     }
     pub(super) fn confirm(&mut self, outcome: &str, expected: &str, p: &Path) -> R<()> {
         if self.intent_digest().as_deref() != Some(expected) || self.confirmed.is_some() {
@@ -116,14 +128,8 @@ pub(super) fn read(j: &Job, h: &Host<'_>, s: &State) -> R<Read> {
         .get("value")
         .filter(|v| v.is_null() || typed(v))
         .ok_or_else(|| err("E_PLUGIN_PROTOCOL", &j.dir))?;
-    let outcome = if let Some((digest, committed)) = &s.confirmed
-        && Some(digest) == s.intent_digest().as_ref()
-    {
-        if *committed {
-            Outcome::Committed
-        } else {
-            Outcome::NotCommitted
-        }
+    let outcome = if let Some(confirmed) = s.confirmed_outcome() {
+        confirmed
     } else if op.is_some() && op == r["op_id"].as_str() {
         match r["outcome"].as_str() {
             Some("committed") => Outcome::Committed,

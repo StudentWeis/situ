@@ -156,6 +156,11 @@ fn exec(method: &str, r: &V) -> Result<V> {
         c
     };
     if let Some(dir) = r["unit_dir"].as_str() {
+        #[cfg(windows)]
+        let dir = dir
+            .strip_prefix(r"\\?\")
+            .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+            .unwrap_or(dir);
         c.current_dir(dir);
     }
     let output = run(c, ms)?;

@@ -56,19 +56,21 @@ impl Repo {
         serde_json::from_slice(&out.stdout).unwrap()
     }
     #[cfg(unix)]
-    fn external(&self, args: &[&str], expected: i32) -> Value {
-        let o = Command::new(env!("CARGO_BIN_EXE_situ"))
-            .env_clear()
+    fn external_command(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_situ"));
+        cmd.env_clear()
             .env("HOME", &self.home)
             .env("PATH", "/usr/bin:/bin")
             .args(["--repo"])
             .arg(&self.root)
             .arg("--state-dir")
             .arg(&self.state)
-            .args(["--json"])
-            .args(args)
-            .output()
-            .unwrap();
+            .args(["--json"]);
+        cmd
+    }
+    #[cfg(unix)]
+    fn external(&self, args: &[&str], expected: i32) -> Value {
+        let o = self.external_command().args(args).output().unwrap();
         assert_eq!(
             o.status.code(),
             Some(expected),
@@ -242,7 +244,7 @@ color={type="string",value="red"}
     repo.run(&["apply"], 0);
     let manifest = repo.root.join("unit/unit.toml");
     let text = fs::read_to_string(&manifest).unwrap();
-    fs::write(&manifest, text.replace("red", "blue")).unwrap();
+    fs::write(&manifest, text.replace("\"red\"", "\"blue\"")).unwrap();
     repo.run(&["apply"], 1);
     let before = repo.ledger();
     assert!(!before.to_string().contains("private-inspection-param"));
@@ -254,6 +256,13 @@ color={type="string",value="red"}
         .next()
         .unwrap();
     assert_eq!(atom["intent"]["op_id"], dispatched);
+    for field in ["action_digest", "auth_digest"] {
+        assert!(
+            atom["intent"][field]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+    }
     fs::write(
         &manifest,
         text.replace("/dispatch", "/new")
@@ -267,7 +276,7 @@ color={type="string",value="red"}
     );
     assert_eq!(repo.ledger(), before);
     assert!(!repo.home.join("new").exists());
-    fs::write(&manifest, text.replace("red", "green")).unwrap();
+    fs::write(&manifest, text.replace("\"red\"", "\"green\"")).unwrap();
     // A freshly trusted replacement cannot certify what the original backend did.
     repo.lua(
         "prefs",
@@ -278,6 +287,29 @@ color={type="string",value="red"}
     assert!(out.to_string().contains("E_STORE_OUTCOME_UNKNOWN"));
     assert_eq!(repo.ledger(), before);
     assert_eq!(
+        fs::read_to_string(repo.home.join("dispatch")).unwrap(),
+        dispatched
+    );
+    let plan = repo.run(&["plan"], 3);
+    let job = &plan["live"]["jobs"][0];
+    repo.run(
+        &[
+            "confirm",
+            job["id"].as_str().unwrap(),
+            "--outcome",
+            "not_committed",
+            "--expect-intent",
+            job["evidence"]["intent_digest"].as_str().unwrap(),
+        ],
+        0,
+    );
+    assert!(repo.run(&["apply"], 1).to_string().contains("E_REPLAN"));
+    assert_eq!(
+        fs::read_to_string(repo.home.join("dispatch")).unwrap(),
+        dispatched
+    );
+    repo.run(&["apply"], 1);
+    assert_ne!(
         fs::read_to_string(repo.home.join("dispatch")).unwrap(),
         dispatched
     );
@@ -370,11 +402,13 @@ esac
             .contains("E_UNTRUSTED_REPO")
     );
     repo.external(&["trust"], 0);
-    assert!(
-        repo.external(&["status"], 0)
-            .to_string()
-            .contains("W_EFFECT_ACTION_CHANGED")
-    );
+    for query in ["status", "plan"] {
+        assert!(
+            repo.external(&[query], 0)
+                .to_string()
+                .contains("W_EFFECT_ACTION_CHANGED")
+        );
+    }
     repo.external(&["apply"], 0);
     assert_eq!(
         fs::read_to_string(repo.home.join("notice")).unwrap(),
@@ -385,6 +419,19 @@ esac
     assert_eq!(
         fs::read_to_string(repo.home.join("notice")).unwrap(),
         "acknowledged\nacknowledged\n"
+    );
+    let manifest = repo.root.join("unit/unit.toml");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("mode=", "action_version='2'\nmode="),
+    )
+    .unwrap();
+    repo.external(&["apply"], 0);
+    assert_eq!(
+        fs::read_to_string(repo.home.join("notice")).unwrap(),
+        "acknowledged\nacknowledged\nacknowledged\n"
     );
 }
 #[test]
@@ -398,7 +445,7 @@ effector='queue'
 path='${home}/queue'
 "#,
     );
-    repo.lua("queue",r#"return situ.effector({
+    let plugin = r#"return situ.effector({
  unknown_recovery='dedup_op_id',claims={{kind='file',param='path'}},
  inspect=function(req)
    if situ.fs.exists(req.params.path..'.settled') then return {status='ok',previous_attempt='settled'} end
@@ -408,11 +455,37 @@ path='${home}/queue'
  apply=function(req)
    if not situ.fs.exists(req.params.path) then situ.fs.write_atomic(req.params.path,req.attempt_id);error('connection closed') end
    assert(situ.fs.read(req.params.path)==req.attempt_id)
+   if situ.fs.exists(req.params.path..'.reply') then
+     if situ.fs.read(req.params.path..'.reply')=='lost' then error('reply lost') end
+     return {committed=false,settled=true}
+   end
    return {committed=true,settled=false,receipt={queued=true}}
- end})"#);
+ end})"#;
+    repo.lua("queue", plugin);
     repo.run(&["trust"], 0);
     repo.run(&["apply"], 1);
     let key = fs::read_to_string(repo.home.join("queue")).unwrap();
+    let original = repo.ledger();
+    repo.lua("queue", &format!("{plugin}\n-- revised action"));
+    repo.run(&["trust"], 0);
+    assert!(
+        repo.run(&["apply"], 3)
+            .to_string()
+            .contains("E_EFFECT_OUTCOME_UNKNOWN")
+    );
+    assert_eq!(repo.ledger(), original);
+    repo.lua("queue", plugin);
+    repo.run(&["trust"], 0);
+    for reply in ["unconfirmed", "lost"] {
+        fs::write(repo.home.join("queue.reply"), reply).unwrap();
+        assert!(
+            repo.run(&["apply"], 1)
+                .to_string()
+                .contains("E_EFFECT_OUTCOME_UNKNOWN")
+        );
+        assert_eq!(repo.ledger(), original);
+    }
+    fs::remove_file(repo.home.join("queue.reply")).unwrap();
     repo.run(&["apply"], 1);
     let s = repo.ledger();
     let a = &s["runtime"]["app/effect/dedup"];
@@ -432,6 +505,53 @@ path='${home}/queue'
         "converged"
     );
 }
+#[test]
+fn durable_terminal_reply_needs_only_a_target_recheck() {
+    for keyed in [false, true] {
+        let repo = Repo::new(
+            "[[effects]]\nname='work'\neffector='worker'\n[effects.params]\npath='${home}/dispatches'",
+        );
+        let fixture = r#"return situ.effector({unknown_recovery='POLICY',claims={{kind='file',param='path'}},
+ inspect=function(req)
+   if situ.fs.exists(req.params.path..'.ok') then return {status='ok'} end
+   if situ.fs.exists(req.params.path) and situ.fs.read(req.params.path):match('!$') then error('cannot recheck') end
+   return {status='pending'}
+ end,
+ apply=function(req)
+   local p=req.params.path
+   if KEYED and not situ.fs.exists(p) then situ.fs.write_atomic(p,req.attempt_id);error('reply lost') end
+   if situ.fs.exists(p) then assert(KEYED and situ.fs.read(p)==req.attempt_id) end
+   situ.fs.write_atomic(p,req.attempt_id..'!');return {committed=true,settled=true,receipt={done=req.attempt_id}}
+ end})"#;
+        repo.lua(
+            "worker",
+            &fixture
+                .replace("POLICY", if keyed { "dedup_op_id" } else { "block" })
+                .replace("KEYED", if keyed { "true" } else { "false" }),
+        );
+        repo.run(&["trust"], 0);
+        if keyed {
+            repo.run(&["apply"], 1);
+        }
+        repo.run(&["apply"], 1);
+        let before = repo.ledger();
+        let state = &before["runtime"]["app/effect/work"];
+        assert_eq!(state["state"], "verifying");
+        assert_eq!(state["settled"], true);
+        let key = &state["dispatches"][0]["attempt_id"];
+        assert_eq!(
+            fs::read_to_string(repo.home.join("dispatches")).unwrap(),
+            format!("{}!", key.as_str().unwrap())
+        );
+        fs::write(repo.home.join("dispatches.ok"), "ready").unwrap();
+        repo.run(&["apply"], 0);
+        let ledger = repo.ledger();
+        let recovered = &ledger["runtime"]["app/effect/work"];
+        assert_eq!(recovered["state"], "converged");
+        assert_eq!(&recovered["receipt"]["done"], key);
+    }
+}
+
 #[test]
 fn native_store_pull_requires_previewed_drift_and_preserves_neighboring_toml() {
     let repo = Repo::new(
@@ -483,12 +603,21 @@ name='sync'
 effector='work'
 [effects.params]
 path='${home}/worklog'
+[[effects]]
+name='then'
+effector='successor'
+[effects.params]
+path='${home}/successor'
 "#,
     );
+    repo.lua("successor", r#"return situ.effector({claims={{kind='file',param='path'}},inspect=function(req)return {status=situ.fs.exists(req.params.path) and 'ok' or 'pending'} end,apply=function(req)situ.fs.write_atomic(req.params.path,'ran');return {committed=true,settled=true} end})"#);
     repo.lua("work",r#"return situ.effector({
  unknown_recovery='overlap_safe',claims={{kind='file',param='path'}},
  inspect=function(req)
-   if situ.fs.exists(req.params.path..'.finished') then return {status='ok',previous_attempt='settled'} end
+   if #req.pending_dispatches==2 and situ.fs.exists(req.params.path..'.finished') and
+      situ.fs.read(req.params.path..'.finished')==req.pending_dispatches[1].attempt_id..'/'..req.pending_dispatches[2].attempt_id then
+     return {status='ok',previous_attempt='settled'}
+   end
    if #req.pending_dispatches>1 then return {status='ok',previous_attempt='unknown'} end
    return {status='pending',previous_attempt='unknown'}
  end,
@@ -513,8 +642,16 @@ path='${home}/worklog'
     );
     repo.run(&["apply"], 3);
     assert_eq!(repo.ledger(), s);
-    fs::write(repo.home.join("worklog.finished"), "all done").unwrap();
+    assert!(!repo.home.join("successor").exists());
+    let first = fs::read_to_string(repo.home.join("worklog")).unwrap();
+    assert_eq!(ds[0]["attempt_id"], first);
+    fs::write(
+        repo.home.join("worklog.finished"),
+        format!("{first}/{}", ds[1]["attempt_id"].as_str().unwrap()),
+    )
+    .unwrap();
     repo.run(&["apply"], 0);
+    assert_eq!(fs::read(repo.home.join("successor")).unwrap(), b"ran");
     assert_eq!(
         repo.ledger()["runtime"]["app/effect/sync"]["state"],
         "converged"
@@ -535,7 +672,7 @@ path='${home}/second'
 #[test]
 fn interrupted_activation_keeps_checkpoint_and_blocks_following_effect() {
     let repo = Repo::new(EFFECTS);
-    let plugin = r#"return situ.effector({claims={{kind='file',param='path'}}, inspect=function(req) if situ.fs.exists(req.params.path) then return {status='ok'} end return {status='pending'} end, apply=function(req) situ.state.checkpoint({phase='started'});situ.fs.write_atomic(req.params.path,'written'); error('reply unavailable') end})"#;
+    let plugin = r#"return situ.effector({claims={{kind='file',param='path'}}, inspect=function(req) if req.in_progress and situ.fs.exists(req.home..'/unavailable') then return {status='skipped'} end if situ.fs.exists(req.params.path) then return {status='ok'} end return {status='pending'} end, apply=function(req) situ.state.checkpoint({phase='started'});situ.fs.write_atomic(req.params.path,'written'); error('reply unavailable') end})"#;
     repo.lua("testeffect", plugin);
     let blocked = repo.run(&["plan"], 3);
     assert!(blocked.to_string().contains("E_UNTRUSTED_REPO"));
@@ -551,6 +688,15 @@ fn interrupted_activation_keeps_checkpoint_and_blocks_following_effect() {
     let attempt = &before["runtime"]["app/effect/first"];
     assert_eq!(attempt["state"], "in_progress");
     assert_eq!(attempt["dispatches"][0]["receipt"]["phase"], "started");
+    fs::write(repo.home.join("unavailable"), "true").unwrap();
+    assert!(
+        repo.run(&["apply"], 3)
+            .to_string()
+            .contains("E_EFFECT_OUTCOME_UNKNOWN")
+    );
+    assert_eq!(repo.ledger(), before);
+    assert!(!repo.home.join("second").exists());
+    fs::remove_file(repo.home.join("unavailable")).unwrap();
     let status = repo.run(&["status"], 3);
     assert!(status.to_string().contains("E_EFFECT_OUTCOME_UNKNOWN"));
     assert_eq!(repo.ledger(), before);
@@ -610,7 +756,7 @@ color={type='string',value='confidential-value'}
 }
 
 #[test]
-fn committed_store_repairs_from_the_original_operation_receipt() {
+fn partial_store_run_repairs_the_lost_reply_and_writes_only_the_missing_key() {
     let repo = Repo::new(
         r#"
 [[stores]]
@@ -619,24 +765,64 @@ store='fixture'
 [stores.params]
 path='${home}/dispatch'
 [stores.values]
-color={type='string',value='blue'}
+a={type='string',value='blue'}
+b={type='string',value='blue'}
+c={type='string',value='blue'}
 "#,
     );
-    repo.lua("fixture",r#"return situ.store({
+    repo.lua("fixture",r#"local function log(p) return situ.fs.exists(p) and situ.json.decode(situ.fs.read(p)) or {} end
+return situ.store({
  claims={{kind='file',param='path'}},capabilities={read=true,apply=true,stage='files',concurrency='atomic'},
  read_batch=function(req)
-  local i=req.items[1];local present=situ.fs.exists(req.params.path)
-  return {items={{key=i.key,value=present and {type='string',value='blue'} or situ.json.decode("null"),activation='active',op_id=i.op_id,outcome=present and i.op_id==situ.fs.read(req.params.path) and 'committed' or 'unknown'}}}
+  local i=req.items[1];local entry=log(req.params.path)[i.key]
+  return {items={{key=i.key,value=entry and entry.value or situ.json.decode('null'),op_id=i.op_id,outcome=entry and entry.op_id==i.op_id and 'committed' or 'unknown'}}}
  end,
- apply_batch=function(req) assert(not situ.fs.exists(req.params.path));situ.fs.write_atomic(req.params.path,req.items[1].op_id);error('lost') end})"#);
+ apply_batch=function(req)
+  local i=req.items[1];local writes=log(req.params.path);assert(not writes[i.key], 'duplicate dispatch')
+  local n=0;for _ in pairs(writes) do n=n+1 end
+  writes[i.key]={value=i.value,op_id=i.op_id};situ.fs.write_atomic(req.params.path,situ.json.encode(writes))
+  if n==1 then error('second reply lost') end
+  return {items={{key=i.key,op_id=i.op_id,outcome='committed'}}}
+ end})"#);
     repo.run(&["trust"], 0);
     repo.run(&["apply"], 1);
-    let op = fs::read_to_string(repo.home.join("dispatch")).unwrap();
+    let writes = || -> Value {
+        serde_json::from_slice(&fs::read(repo.home.join("dispatch")).unwrap()).unwrap()
+    };
+    let before = writes();
+    assert_eq!(before.as_object().unwrap().len(), 2);
     repo.run(&["apply"], 0);
-    let s = repo.ledger();
-    let state = s["stores"].as_object().unwrap().values().next().unwrap();
-    assert!(state["base"].is_string() && state["intent"].is_null());
-    assert_eq!(fs::read_to_string(repo.home.join("dispatch")).unwrap(), op);
+    let after = writes();
+    for key in ["a", "b", "c"] {
+        assert_eq!(after[key]["value"]["value"], "blue");
+        if !before[key].is_null() {
+            assert_eq!(before[key], after[key]);
+        }
+    }
+    let ledger = repo.ledger();
+    let atoms = ledger["stores"].as_object().unwrap();
+    assert_eq!(atoms.len(), 3);
+    assert!(
+        atoms
+            .values()
+            .all(|s| s["base"].is_string() && s["intent"].is_null())
+    );
+}
+
+#[test]
+fn best_effort_is_not_a_lock_for_a_shared_file_store() {
+    let repo = Repo::new(
+        "[[stores]]\nname='prefs'\nstore='fixture'\n[stores.params]\npath='${home}/shared'\n[stores.values]\nx={type='bool',value=true}",
+    );
+    repo.lua("fixture", "return situ.store({claims={{kind='file',param='path'}},capabilities={read=true,apply=true,stage='files',concurrency='best_effort'}})");
+    repo.run(&["trust"], 0);
+    assert!(
+        repo.run(&["apply"], 3)
+            .to_string()
+            .contains("E_STORE_CONCURRENCY")
+    );
+    assert!(!repo.home.join("shared").exists());
+    assert!(!repo.state.join("situ/repos/live-test.json").exists());
 }
 
 #[test]
@@ -690,6 +876,108 @@ secret='confidential-value'"#,
 
 #[cfg(unix)]
 #[test]
+fn exec_rechecks_the_target_after_a_durable_synchronous_reply() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new(
+        r#"[[effects]]
+name='run'
+effector='exec'
+[effects.params]
+check=['./fixture','check','${home}/ready']
+apply=['./fixture','apply','${home}/runs']
+claims=[{kind='file',target='${home}/runs'}]
+synchronous=true
+"#,
+    );
+    let script = repo.root.join("unit/fixture");
+    let source = "#!/bin/sh\nif [ \"$1\" = check ]; then [ -f \"$2\" ] || exit 2; else printf x >> \"$2\"; fi\n";
+    fs::write(&script, source).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    repo.external(&["trust"], 0);
+    fs::write(&script, format!("{source}# changed\n")).unwrap();
+    assert!(
+        repo.external(&["apply"], 3)
+            .to_string()
+            .contains("E_UNTRUSTED_REPO")
+    );
+    assert!(!repo.home.join("runs").exists());
+    repo.external(&["trust"], 0);
+    assert!(
+        repo.external(&["apply"], 1)
+            .to_string()
+            .contains("E_EFFECT_NOT_CONVERGED")
+    );
+    let ledger = repo.ledger();
+    let s = &ledger["runtime"]["app/effect/run"];
+    assert_eq!(s["state"], "verifying");
+    assert_eq!(s["settled"], true);
+    fs::write(repo.home.join("ready"), "ready").unwrap();
+    repo.external(&["apply"], 0);
+    assert_eq!(
+        repo.ledger()["runtime"]["app/effect/run"]["state"],
+        "converged"
+    );
+    assert_eq!(fs::read(repo.home.join("runs")).unwrap(), b"x");
+}
+
+#[cfg(unix)]
+#[test]
+fn killing_apply_after_dispatch_does_not_replay_an_unknown_effect() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    let repo = Repo::new(
+        r#"[[effects]]
+name='run'
+effector='exec'
+[effects.params]
+check=['./fixture','check']
+apply=['./fixture','apply','${home}/runs','${home}/release']
+claims=[{kind='file',target='${home}/runs'}]
+synchronous=true
+"#,
+    );
+    let script = repo.root.join("unit/fixture");
+    // Signal dispatch by publishing one byte. Do not return a completion receipt
+    // until released. Bound the helper's life even if the test process exits.
+    fs::write(&script, "#!/bin/sh\n[ \"$1\" != check ] || exit 2\nprintf x >> \"$2\" || exit 1\ni=0\nwhile [ ! -e \"$3\" ] && [ \"$i\" -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    repo.external(&["trust"], 0);
+    let mut child = repo
+        .external_command()
+        .arg("apply")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let runs = repo.home.join("runs");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while fs::read(&runs).ok().as_deref() != Some(b"x") && Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("apply exited before dispatch: {status}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    fs::write(repo.home.join("release"), b"release").unwrap();
+    assert!(!status.success());
+    assert_eq!(fs::read(&runs).unwrap(), b"x");
+    let before = repo.ledger();
+    assert_eq!(before["runtime"]["app/effect/run"]["state"], "in_progress");
+    assert!(
+        repo.external(&["apply"], 3)
+            .to_string()
+            .contains("E_EFFECT_OUTCOME_UNKNOWN")
+    );
+    assert_eq!(repo.ledger(), before);
+    assert_eq!(fs::read(runs).unwrap(), b"x");
+}
+
+#[cfg(unix)]
+#[test]
 fn exec_cannot_claim_keyed_recovery_even_if_synchronous() {
     let repo = Repo::new(
         r#"[[effects]]
@@ -734,6 +1022,7 @@ path='${home}/attempt'
     repo.run(&["apply"], 1);
     let before = repo.ledger();
     for (target, prev, expected, code) in [
+        ("pending", "unknown", "E_EFFECT_OUTCOME_UNKNOWN", 3),
         ("ok", "unknown", "E_EFFECT_OUTCOME_UNKNOWN", 3),
         ("skipped", "settled", "E_EFFECT_OUTCOME_UNKNOWN", 3),
         ("blocked", "not_committed", "E_EFFECT_OUTCOME_UNKNOWN", 3),
@@ -780,6 +1069,28 @@ path='${home}/attempt'
     );
     assert!(repo.run(&["apply"], 1).to_string().contains("E_REPLAN"));
     assert!(repo.ledger()["runtime"]["app/effect/work"].is_null());
+    assert_eq!(
+        fs::read_to_string(repo.home.join("attempt")).unwrap(),
+        retry
+    );
+    repo.run(&["apply"], 1);
+    let retry = fs::read_to_string(repo.home.join("attempt")).unwrap();
+    fs::write(
+        &p,
+        fs::read_to_string(&p).unwrap().replace("'two'", "'three'"),
+    )
+    .unwrap();
+    fs::write(
+        repo.home.join("attempt.observation"),
+        r#"{"status":"pending","previous_attempt":"settled"}"#,
+    )
+    .unwrap();
+    assert!(repo.run(&["apply"], 1).to_string().contains("E_REPLAN"));
+    assert!(repo.ledger()["runtime"]["app/effect/work"].is_null());
+    assert_eq!(
+        fs::read_to_string(repo.home.join("attempt")).unwrap(),
+        retry
+    );
 }
 
 #[test]
