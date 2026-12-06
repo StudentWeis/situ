@@ -18,6 +18,41 @@ pub(super) struct Choices {
     first_existing: Vec<String>,
 }
 impl Target {
+    pub(super) fn validate_static(&self, p: &Path) -> R<()> {
+        match self {
+            Self::Single(s) => {
+                if s.is_empty() {
+                    return Err(err("E_TARGET", p));
+                }
+                Ok(())
+            }
+            Self::Candidates(c) => {
+                if c.first_existing.is_empty() || c.first_existing.iter().any(String::is_empty) {
+                    return Err(err("E_TARGET", p));
+                }
+                Ok(())
+            }
+            Self::Platform(map) => {
+                if map.is_empty()
+                    || map
+                        .keys()
+                        .any(|k| !matches!(k.as_str(), "macos" | "linux" | "windows" | "unix"))
+                {
+                    return Err(err("E_PLATFORM", p));
+                }
+                for child in map.values() {
+                    child.validate_static(p)?;
+                }
+                Ok(())
+            }
+        }
+    }
+    pub(super) fn static_literal(&self) -> Option<&str> {
+        match self {
+            Self::Single(s) if !s.contains("${") && !s.starts_with("~/") => Some(s.as_str()),
+            _ => None,
+        }
+    }
     pub(super) fn resolve(
         &self,
         e: &Env,
@@ -107,9 +142,7 @@ pub(super) fn expand_resource(
             }
             Ok(vec![(source, t.resolve(e, unit, owned)?)])
         }
-        (None, Some(pattern), Some(t), None) | (None, Some(pattern), None, Some(t))
-            if r.kind == super::Kind::Link =>
-        {
+        (None, Some(pattern), Some(t), None) | (None, Some(pattern), None, Some(t)) => {
             let target = t.resolve(e, unit, owned)?;
             if metadata(&target)?.is_some_and(|m| !m.is_dir()) {
                 return Err(err("E_ISOLATED_WRITE_ESCAPE", &target));
@@ -126,6 +159,9 @@ pub(super) fn expand_resource(
                 return Err(err("E_GLOB", unit));
             }
             let base = disk(prefix.canonicalize(), &prefix)?;
+            if !base.starts_with(&e.repo) {
+                return Err(err("E_SOURCE_ESCAPE", &base));
+            }
             if !base.is_dir() {
                 return Err(err("E_SOURCE_TYPE", &base));
             }
@@ -170,49 +206,37 @@ pub(super) fn expand_resource(
 
 impl Env {
     pub(super) fn expand(&self, input: &str, unit: &Path, depth: u8) -> R<String> {
-        if depth > 16 {
-            return Err(err("E_VARIABLE", unit));
-        }
-        let mut input = input;
-        let mut out = String::new();
-        while let Some((before, rest)) = input.split_once("${") {
-            out.push_str(before);
-            let mut nested = 0;
-            let mut end = None;
-            for (i, c) in rest.char_indices() {
-                if c == '{' {
-                    nested += 1
-                } else if c == '}' {
-                    if nested == 0 {
-                        end = Some(i);
-                        break;
+        situ_core::template::expand(
+            input,
+            depth,
+            &mut |expr, next_depth| {
+                if let Some(expr) = expr.strip_prefix("env:") {
+                    let (name, fallback) = expr
+                        .split_once(":-")
+                        .map_or((expr, None), |(a, b)| (a, Some(b)));
+                    if name.is_empty()
+                        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        return Err(err("E_VARIABLE", unit));
                     }
-                    nested -= 1
+                    return match std::env::var(name) {
+                        Ok(v) if !v.is_empty() => Ok(v),
+                        Ok(_) | Err(std::env::VarError::NotPresent) => self.expand(
+                            fallback.ok_or_else(|| err("E_VARIABLE", unit))?,
+                            unit,
+                            next_depth,
+                        ),
+                        Err(_) => Err(err("E_PATH_ENCODING", unit)),
+                    };
                 }
-            }
-            let i = end.ok_or_else(|| err("E_VARIABLE", unit))?;
-            let expr = &rest[..i];
-            input = &rest[i + 1..];
-            let value = if let Some(expr) = expr.strip_prefix("env:") {
-                let (name, fallback) = expr
-                    .split_once(":-")
-                    .map_or((expr, None), |(a, b)| (a, Some(b)));
-                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                {
-                    return Err(err("E_VARIABLE", unit));
+                if let Some(v) = self.vars.get(expr) {
+                    return self.expand(v, unit, next_depth);
                 }
-                match std::env::var(name) {
-                    Ok(v) if !v.is_empty() => v,
-                    Ok(_) | Err(std::env::VarError::NotPresent) => self.expand(
-                        fallback.ok_or_else(|| err("E_VARIABLE", unit))?,
-                        unit,
-                        depth + 1,
-                    )?,
-                    Err(_) => return Err(err("E_PATH_ENCODING", unit)),
+                match expr {
+                    "os" => return Ok(std::env::consts::OS.to_owned()),
+                    "arch" => return Ok(std::env::consts::ARCH.to_owned()),
+                    _ => {}
                 }
-            } else if let Some(v) = self.vars.get(expr) {
-                self.expand(v, unit, depth + 1)?
-            } else {
                 let (key, posix) = expr
                     .strip_suffix("_posix")
                     .map_or((expr, false), |k| (k, true));
@@ -231,6 +255,15 @@ impl Env {
                     "repo" => self.repo.clone(),
                     "unit_dir" => unit.to_owned(),
                     "xdg_config" => xdg("XDG_CONFIG_HOME", ".config"),
+                    "cache_dir" => {
+                        if cfg!(target_os = "macos") {
+                            self.home.join("Library/Caches")
+                        } else if cfg!(windows) {
+                            xdg("LOCALAPPDATA", "AppData/Local")
+                        } else {
+                            xdg("XDG_CACHE_HOME", ".cache")
+                        }
+                    }
                     "data_dir" => {
                         if cfg!(windows) {
                             xdg("LOCALAPPDATA", "AppData/Local")
@@ -253,16 +286,14 @@ impl Env {
                     _ => return Err(err("E_VARIABLE", unit)),
                 };
                 let s = p.to_str().ok_or_else(|| err("E_PATH_ENCODING", unit))?;
-                if posix && cfg!(windows) {
+                Ok(if posix && cfg!(windows) {
                     s.replace('\\', "/")
                 } else {
                     s.into()
-                }
-            };
-            out.push_str(&value);
-        }
-        out.push_str(input);
-        Ok(out)
+                })
+            },
+            &|| err("E_VARIABLE", unit),
+        )
     }
     pub(super) fn path(&self, target: &str, unit: &Path) -> R<PathBuf> {
         let expanded = self.expand(target, unit, 0)?;

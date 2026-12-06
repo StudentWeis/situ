@@ -7,6 +7,11 @@ on:
       - '.github/workflows/macos-acceptance.yml'
       - 'validation/platform/accept.py'
       - 'validation/platform/macos-service.py'
+      - 'crates/situ-plugins/**'
+      - 'crates/situ-pal/**'
+      - 'crates/situ-cli/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
 
 permissions:
   contents: read

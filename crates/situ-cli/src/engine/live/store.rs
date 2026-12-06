@@ -201,17 +201,163 @@ fn decide(j: &Job, s: &State, r: &Read, prefer_repo: bool) -> (&'static str, Val
     (decision, evidence)
 }
 
-pub(super) fn inspect(j: &mut Job, h: &Host<'_>, l: &Ledger) -> R<()> {
-    let s = l.live.stores.get(&j.id).cloned().unwrap_or_default();
-    let r = read(j, h, &s).map_err(|e| {
-        if s.intent.is_some() {
-            err("E_STORE_OUTCOME_UNKNOWN", &j.dir)
-        } else {
-            e
+pub(super) fn read_many(jobs: &[&Job], h: &Host<'_>, l: &Ledger) -> R<BTreeMap<String, Read>> {
+    if jobs.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut items = Vec::with_capacity(jobs.len());
+    for j in jobs {
+        let (key, desired) = payload(j);
+        if !typed(desired) {
+            return Err(err("E_STORE_TYPE", &j.dir));
         }
-    })?;
+        let op = l
+            .live
+            .stores
+            .get(&j.id)
+            .and_then(|s| s.intent.as_ref())
+            .map(|i| i.op_id.as_str());
+        items.push(json!({"key": key, "op_id": op}));
+    }
+    let resp = h.call(jobs[0], "read_batch", json!({"items": items}))?;
+    let returned = resp["items"]
+        .as_array()
+        .ok_or_else(|| err("E_PLUGIN_PROTOCOL", &jobs[0].dir))?;
+    if returned.len() != jobs.len() {
+        return Err(err("E_PLUGIN_PROTOCOL", &jobs[0].dir));
+    }
+    let mut out = BTreeMap::new();
+    for (j, r) in jobs.iter().zip(returned) {
+        let (key, _) = payload(j);
+        if r["key"].as_str() != Some(key) {
+            return Err(err("E_PLUGIN_PROTOCOL", &j.dir));
+        }
+        let s = l.live.stores.get(&j.id).cloned().unwrap_or_default();
+        let op = s.intent.as_ref().map(|i| i.op_id.as_str());
+        let v = r
+            .get("value")
+            .filter(|v| v.is_null() || typed(v))
+            .ok_or_else(|| err("E_PLUGIN_PROTOCOL", &j.dir))?;
+        let outcome = if let Some(confirmed) = s.confirmed_outcome() {
+            confirmed
+        } else if op.is_some() && op == r["op_id"].as_str() {
+            match r["outcome"].as_str() {
+                Some("committed") => Outcome::Committed,
+                Some("not_committed") => Outcome::NotCommitted,
+                _ => Outcome::Unknown,
+            }
+        } else {
+            Outcome::Unknown
+        };
+        if !matches!(
+            r["activation"].as_str(),
+            None | Some("active" | "pending_activation")
+        ) {
+            return Err(err("E_PLUGIN_PROTOCOL", &j.dir));
+        }
+        out.insert(
+            j.id.clone(),
+            Read {
+                value: v.clone(),
+                hash: (!v.is_null()).then(|| hash(v)),
+                pending: r["activation"] == "pending_activation",
+                outcome,
+            },
+        );
+    }
+    Ok(out)
+}
+pub(super) fn inspect_with_read(j: &mut Job, h: &Host<'_>, l: &Ledger, pre: Option<Read>) -> R<()> {
+    let s = l.live.stores.get(&j.id).cloned().unwrap_or_default();
+    let r = match pre {
+        Some(r) => r,
+        None => read(j, h, &s).map_err(|e| {
+            if s.intent.is_some() {
+                err("E_STORE_OUTCOME_UNKNOWN", &j.dir)
+            } else {
+                e
+            }
+        })?,
+    };
     (j.decision, j.evidence) = decide(j, &s, &r, h.e.prefer_repo);
     Ok(())
+}
+pub(super) fn commit_batch(jobs: &[&Job], h: &Host<'_>, l: &mut Ledger) -> R<Vec<R<()>>> {
+    let reads = read_many(jobs, h, l)?;
+    let mut states = Vec::with_capacity(jobs.len());
+    let mut req_items = Vec::with_capacity(jobs.len());
+    let mut op_ids = Vec::with_capacity(jobs.len());
+    for j in jobs {
+        let mut s = l.live.stores.get(&j.id).cloned().unwrap_or_default();
+        let r = reads
+            .get(&j.id)
+            .ok_or_else(|| err("E_PLUGIN_PROTOCOL", &j.dir))?;
+        let (decision, evidence) = decide(j, &s, r, h.e.prefer_repo);
+        if decision != j.decision || evidence != j.evidence {
+            return Err(err("E_PLAN_CHANGED", &j.dir));
+        }
+        let (key, desired) = payload(j);
+        let goal = hash(desired);
+        s.confirmed = None;
+        let id = if let Some(i) = &s.intent {
+            i.op_id.clone()
+        } else {
+            next_id(l, &j.id)?
+        };
+        s.intent = Some(Intent {
+            op_id: id.clone(),
+            expected: r.hash.clone(),
+            desired: goal,
+            action_digest: j.action_digest.clone(),
+            auth_digest: j.auth_digest.clone(),
+            binding: Some(Binding {
+                address_digest: address(j),
+                claims_digest: hash(&json!(j.claims)),
+                meta: removal::Meta::capture(j),
+            }),
+        });
+        l.live.stores.insert(j.id.clone(), s.clone());
+        req_items.push(json!({"key": key, "expected": r.value, "op_id": id, "value": desired}));
+        op_ids.push(id);
+        states.push(s);
+    }
+    h.save(l)?;
+    let resp = h
+        .call(jobs[0], "apply_batch", json!({"items": req_items}))
+        .map_err(|_| err("E_STORE_OUTCOME_UNKNOWN", &jobs[0].dir))?;
+    let returned = resp["items"]
+        .as_array()
+        .ok_or_else(|| err("E_STORE_OUTCOME_UNKNOWN", &jobs[0].dir))?;
+    if returned.len() != jobs.len() {
+        return Err(err("E_STORE_OUTCOME_UNKNOWN", &jobs[0].dir));
+    }
+    let mut outcomes = Vec::with_capacity(jobs.len());
+    for (((j, mut s), id), reply) in jobs.iter().zip(states).zip(op_ids).zip(returned) {
+        let (key, desired) = payload(j);
+        if reply["key"].as_str() != Some(key) || reply["op_id"] != id {
+            outcomes.push(Err(err("E_STORE_OUTCOME_UNKNOWN", &j.dir)));
+            continue;
+        }
+        match reply["outcome"].as_str() {
+            Some("committed") => {
+                s.intent = None;
+                s.base = Some(hash(desired));
+                s.pending_activation = reply["activation"] == "pending_activation";
+                l.live.stores.insert(j.id.clone(), s);
+                outcomes.push(Ok(()));
+            }
+            Some("not_committed") => {
+                s.intent = None;
+                l.live.stores.insert(j.id.clone(), s);
+                outcomes.push(Err(err("E_STORE_NOT_COMMITTED", &j.dir)));
+            }
+            _ => {
+                outcomes.push(Err(err("E_STORE_OUTCOME_UNKNOWN", &j.dir)));
+            }
+        }
+    }
+    h.save(l)?;
+    Ok(outcomes)
 }
 pub(super) fn commit(j: &Job, h: &Host<'_>, l: &mut Ledger) -> R<()> {
     let mut s = l.live.stores.get(&j.id).cloned().unwrap_or_default();

@@ -8,27 +8,26 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-anyhow = "1"
-blake3 = "1"
-glob = "0.3"
+anyhow.workspace = true
+blake3.workspace = true
+glob.workspace = true
 cap-std = "4"
 cap-fs-ext = "4"
 uuid = { version = "1", features = ["v4"] }
-walkdir = "2"
-situ-protocol = { path = "../situ-protocol" }
+walkdir.workspace = true
+situ-protocol.workspace = true
 mlua = { version = "0.11", features = ["lua54", "vendored", "serde", "error-send"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde.workspace = true
+serde_json.workspace = true
 sha2 = "0.10"
-situ-pack = { path = "../situ-pack" }
-situ-pal = { path = "../situ-pal" }
-tempfile = "3"
-toml = "0.8"
+situ-pack.workspace = true
+situ-pal.workspace = true
+tempfile.workspace = true
+toml.workspace = true
 rust-ini = "0.21"
 which = "8"
 
 [target.'cfg(windows)'.dependencies]
-known-folders = "1"
 renamore = "0.3"
 
 [target.'cfg(unix)'.dependencies]

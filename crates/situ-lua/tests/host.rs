@@ -171,3 +171,41 @@ fn isolated_tree_claim_does_not_enter_a_linked_directory() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn pcall_catches_codec_errors_but_never_bypasses_instruction_limit() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path();
+    let module = repo.join("lua/safe");
+    fs::create_dir_all(&module)?;
+    fs::write(
+        module.join("init.lua"),
+        r#"return {
+          catch_err = {
+            inspect = function()
+              local ok, err = pcall(function() return situ.json.decode("{bad") end)
+              assert(not ok and type(err) == "string")
+              local ok2, val = xpcall(function() error("boom") end, function(e) return "handled:"..e end)
+              assert(not ok2 and val:find("handled:"))
+              return { status = "ok" }
+            end
+          },
+          infinite = {
+            inspect = function()
+              while true do
+                pcall(function() while true do end end)
+              end
+            end
+          }
+        }"#,
+    )?;
+    let host = load(repo)?;
+    let ctx = Context::default();
+    let res = host.call("safe.catch_err", Method::Inspect, &Value::Null, &ctx, None)?;
+    assert_eq!(res["status"], "ok");
+    let err = host
+        .call("safe.infinite", Method::Inspect, &Value::Null, &ctx, None)
+        .unwrap_err();
+    assert!(err.to_string().contains("Lua instruction limit"), "{err}");
+    Ok(())
+}

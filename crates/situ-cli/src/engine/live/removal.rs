@@ -20,11 +20,31 @@ impl Meta {
             if matches!(j.plugin.as_str(), "launchd" | "systemd-user" | "win-task") {
                 let public = match k.as_str() {
                     "name" | "path" => v.as_str().is_some_and(|s| !s.is_empty()),
+                    "enabled" if j.plugin == "systemd-user" => v.is_boolean(),
                     "program_arguments" if j.plugin == "launchd" => v
                         .as_array()
                         .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string)),
                     _ => false,
                 };
+                if public {
+                    params.insert(k.clone(), v.clone());
+                } else {
+                    addressable = false;
+                }
+            } else if j.plugin == "exec" && j.params.get("cleanup").is_some() {
+                let public = matches!(
+                    k.as_str(),
+                    "check"
+                        | "precheck"
+                        | "apply"
+                        | "cleanup"
+                        | "cwd"
+                        | "claims"
+                        | "timeout_ms"
+                        | "synchronous"
+                        | "batch"
+                        | "pending_exit_codes"
+                );
                 if public {
                     params.insert(k.clone(), v.clone());
                 } else {
@@ -112,6 +132,14 @@ fn read(j: &Job, h: &Host<'_>, l: &Ledger) -> R<(&'static str, Value)> {
         return Err(err("E_CLAIM_CHANGED", &j.dir));
     }
     let op = l.live.cleanup_intents.get(&j.id);
+    let confirmed = op.and_then(|op_id| {
+        let expected = cleanup_intent_digest(&j.id, op_id);
+        l.live
+            .cleanup_confirmed
+            .get(&j.id)
+            .filter(|(d, _)| *d == expected)
+            .map(|(_, committed)| *committed)
+    });
     match &j.task {
         Task::Store { key, .. } => {
             if desc["capabilities"]["unset"] != true {
@@ -134,16 +162,31 @@ fn read(j: &Job, h: &Host<'_>, l: &Ledger) -> R<(&'static str, Value)> {
             if it["activation"] != "active" {
                 return Err(err("E_PENDING_ACTIVATION", &j.dir));
             }
-            let ev =
-                json!({"local":(!value.is_null()).then(||hash(value)),"base":s.base,"op_id":op});
+            let ev = json!({"local":(!value.is_null()).then(||hash(value)),"base":s.base,"op_id":op,"confirmed":confirmed});
             if let Some(op) = op {
-                if &it["op_id"] != op
-                    || !matches!(it["outcome"].as_str(), Some("committed" | "not_committed"))
-                {
-                    return Err(err("E_STORE_OUTCOME_UNKNOWN", &j.dir));
-                }
-                if it["outcome"] == "committed" && !value.is_null() {
-                    return Err(err("E_LOCAL_DRIFT", &j.dir));
+                match confirmed {
+                    Some(true) => {
+                        if value.is_null() {
+                            return Ok(("release", ev));
+                        }
+                        return Err(err("E_LOCAL_DRIFT", &j.dir));
+                    }
+                    Some(false) => {
+                        // Operator confirmed prior cleanup did not commit; allow re-evaluating below.
+                    }
+                    None => {
+                        if &it["op_id"] != op
+                            || !matches!(
+                                it["outcome"].as_str(),
+                                Some("committed" | "not_committed")
+                            )
+                        {
+                            return Err(err("E_CLEANUP_OUTCOME_UNKNOWN", &j.dir));
+                        }
+                        if it["outcome"] == "committed" && !value.is_null() {
+                            return Err(err("E_LOCAL_DRIFT", &j.dir));
+                        }
+                    }
                 }
             }
             if value.is_null() {
@@ -155,9 +198,6 @@ fn read(j: &Job, h: &Host<'_>, l: &Ledger) -> R<(&'static str, Value)> {
             }
         }
         Task::Effect { .. } => {
-            if op.is_some() {
-                return Err(err("E_EFFECT_OUTCOME_UNKNOWN", &j.dir));
-            }
             let s = l
                 .live
                 .runtime
@@ -166,11 +206,23 @@ fn read(j: &Job, h: &Host<'_>, l: &Ledger) -> R<(&'static str, Value)> {
             if s.attempt().is_some() {
                 return Err(err("E_EFFECT_OUTCOME_UNKNOWN", &j.dir));
             }
+            if op.is_some() {
+                match confirmed {
+                    Some(true) => {
+                        return Ok(("release", json!({"base":hash(&json!(s)),"confirmed":true})));
+                    }
+                    Some(false) => {}
+                    None => return Err(err("E_CLEANUP_OUTCOME_UNKNOWN", &j.dir)),
+                }
+            }
             let resp=h.call(j,"inspect",json!({"cleanup":true,"in_progress":false,"pending_dispatches":[],"receipt":s.receipt()}))?;
             if resp["status"] != "ok" {
                 return Err(err("E_CLEANUP_DRIFT", &j.dir));
             }
-            Ok(("cleanup", json!({"base":hash(&json!(s))})))
+            Ok((
+                "cleanup",
+                json!({"base":hash(&json!(s)),"confirmed":confirmed}),
+            ))
         }
     }
 }
@@ -303,6 +355,7 @@ impl Remove {
             }
         }
         l.live.cleanup_intents.remove(&self.id);
+        l.live.cleanup_confirmed.remove(&self.id);
         l.live.prune_meta.remove(&self.id);
         l.live.stores.remove(&self.id);
         l.live.runtime.remove(&self.id);

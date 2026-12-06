@@ -1,36 +1,25 @@
+use super::PublishMode;
 use std::{
-    fs::{self, Permissions},
-    io,
+    fs::{self, File},
+    io::{self, Write},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::FromRawHandle},
     path::Path,
     process::Command,
     thread,
     time::Duration,
 };
+use windows_permissions::{
+    LocalBox, SecurityDescriptor,
+    constants::{SeObjectType::SE_FILE_OBJECT, SecurityInformation},
+    utilities::current_process_sid,
+    wrappers,
+};
+use windows_sys::Win32::{
+    Foundation::INVALID_HANDLE_VALUE,
+    Security::SECURITY_ATTRIBUTES,
+    Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE},
+};
 
-// CreateNew with a creation-time DACL: a post-create Set-Acl on a populated file would
-// disclose sensitive bytes through handles opened before the DACL was installed.
-const CREATE: &str = r#"$ErrorActionPreference='Stop'
-if ($env:SITU_INHERIT -eq '1') {
-  $acl=[IO.File]::GetAccessControl($env:SITU_DEST)
-  $acl.SetAccessRuleProtection($true,$true)
-} else {
-  $acl=[Security.AccessControl.FileSecurity]::new()
-  $acl.SetAccessRuleProtection($true,$false)
-  $ids=@([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,'S-1-5-18','S-1-5-32-544')
-  foreach ($id in $ids) {
-    $sid=[Security.Principal.SecurityIdentifier]::new($id)
-    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))
-  }
-}
-$f=[IO.FileStream]::new($env:SITU_NEW,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::FullControl,[IO.FileShare]::None,4096,[IO.FileOptions]::None,$acl)
-try{
-  try{
-    [Console]::OpenStandardInput().CopyTo($f)
-    $f.Flush($true)
-  }finally{$f.Dispose()}
-  if ($env:SITU_READONLY -eq '1'){[IO.File]::SetAttributes($env:SITU_NEW,[IO.FileAttributes]::ReadOnly)}
-}catch{[IO.File]::Delete($env:SITU_NEW);throw}
-"#;
 mod private;
 pub use private::is_private;
 
@@ -49,6 +38,7 @@ fn retry<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
         }
     })
 }
+
 pub fn system_powershell() -> io::Result<Command> {
     Ok(Command::new(
         known_folders::get_known_folder_path(known_folders::KnownFolder::System)
@@ -56,42 +46,114 @@ pub fn system_powershell() -> io::Result<Command> {
             .join(r"WindowsPowerShell\v1.0\powershell.exe"),
     ))
 }
+
+fn private_descriptor() -> io::Result<LocalBox<SecurityDescriptor>> {
+    let user = current_process_sid()?;
+    format!("D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)")
+        .parse()
+        .map_err(|_| io::Error::other("E_TARGET_ACL"))
+}
+
+fn existing_dacl_descriptor(path: &Path) -> io::Result<LocalBox<SecurityDescriptor>> {
+    let file = File::options()
+        .access_mode(winapi::um::winnt::READ_CONTROL)
+        .custom_flags(winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let sd = wrappers::GetSecurityInfo(&file, SE_FILE_OBJECT, SecurityInformation::Dacl)?;
+    let sddl = wrappers::ConvertSecurityDescriptorToStringSecurityDescriptor(
+        &sd,
+        SecurityInformation::Dacl,
+    )?
+    .into_string()
+    .map_err(|_| io::Error::other("E_TARGET_ACL"))?;
+    let protected = if sddl.starts_with("D:P") {
+        sddl
+    } else if let Some(rest) = sddl.strip_prefix("D:") {
+        let (flags, aces) = rest
+            .split_once('(')
+            .ok_or_else(|| io::Error::other("E_TARGET_ACL"))?;
+        let flags = flags.replace("AI", "").replace("AR", "");
+        format!("D:P{flags}({aces}")
+    } else {
+        return Err(io::Error::other("E_TARGET_ACL"));
+    };
+    protected
+        .parse()
+        .map_err(|_| io::Error::other("E_TARGET_ACL"))
+}
+
+#[allow(unsafe_code)]
+fn create_new_with_sd(path: &Path, sd: Option<&SecurityDescriptor>) -> io::Result<File> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let sa = sd.map(|desc| SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: (desc as *const SecurityDescriptor).cast_mut().cast(),
+        bInheritHandle: 0,
+    });
+    let sa_ptr = sa
+        .as_ref()
+        .map_or(std::ptr::null(), |s| s as *const SECURITY_ATTRIBUTES);
+    // SAFETY: `wide` is NUL-terminated for the call duration, and `sa_ptr` is either null
+    // or points to a live `SECURITY_ATTRIBUTES` backed by a live `SecurityDescriptor`.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_WRITE,
+            0,
+            sa_ptr,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `CreateFileW` returned a newly owned valid file handle.
+    Ok(unsafe { File::from_raw_handle(handle.cast()) })
+}
+
 pub(super) fn publish_inner(
     path: &Path,
     bytes: &[u8],
-    permissions: Option<Permissions>,
+    mode: PublishMode,
     intent: super::Intent,
 ) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("missing parent"))?;
     let original = retry(|| intent.identity(path))?;
+    let sd = match &mode {
+        PublishMode::Private => Some(private_descriptor()?),
+        PublishMode::Exact(_) if matches!(intent, super::Intent::Replace(_)) => {
+            Some(existing_dacl_descriptor(path)?)
+        }
+        PublishMode::Default | PublishMode::Exact(_) => None,
+    };
+    let readonly = match &mode {
+        PublishMode::Exact(p) => p.readonly(),
+        PublishMode::Default | PublishMode::Private => false,
+    };
     let temp = tempfile::Builder::new().make_in(parent, |new| {
-        let mut cmd = system_powershell()?;
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", CREATE])
-            .env("SITU_NEW", dunce::simplified(new))
-            .env("SITU_DEST", dunce::simplified(path))
-            .env(
-                "SITU_INHERIT",
-                if matches!(intent, super::Intent::Replace(_)) && permissions.is_some() {
-                    "1"
-                } else {
-                    "0"
-                },
-            );
-        cmd.env(
-            "SITU_READONLY",
-            if permissions.as_ref().is_some_and(|p| p.readonly()) {
-                "1"
-            } else {
-                "0"
-            },
-        );
-        if !super::process::run_input(cmd, Duration::from_secs(60), bytes)?
-            .status
-            .success()
-        {
-            return Err(io::Error::other("E_TARGET_ACL"));
+        let mut file = create_new_with_sd(new, sd.as_deref())?;
+        let write_result = (|| -> io::Result<()> {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        drop(file);
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(new);
+            return Err(err);
+        }
+        if readonly {
+            let mut perms = fs::metadata(new)?.permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(new, perms)?;
         }
         Ok(())
     })?;
@@ -104,7 +166,7 @@ pub(super) fn publish_inner(
         } else {
             file.persist_noclobber(path)
         };
-        r.map(|_| ()).map_err(|e| {
+        r.map_err(|e| {
             pending = Some(e.file);
             e.error
         })
@@ -154,6 +216,7 @@ pub fn publish_junction(source: &Path, target: &Path, replace: bool) -> io::Resu
     make(&link)?;
     retry(|| fs::rename(&link, target))
 }
+
 /// Explicit Windows batch contract. Reject expansion/redirection characters in the
 /// wrapper path as well as arguments. No shell fallback in native program dispatch.
 pub fn cmd_shim(program: &Path, args: &[&str]) -> io::Result<Command> {

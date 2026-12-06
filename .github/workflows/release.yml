@@ -72,6 +72,7 @@ jobs:
             sudo apt-get update
             sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends pkg-config libssl-dev zlib1g-dev
           fi
+          printf 'OPENSSL_STATIC=1\n' >> "$GITHUB_ENV"
 
       - name: Configure static OpenSSL on macOS
         if: runner.os == 'macOS'
@@ -104,6 +105,18 @@ jobs:
           otool -L "$path"
           if otool -L "$path" | grep -E '(/opt/homebrew|/usr/local)/'; then
             echo "Unexpected non-system dylib dependency in $path" >&2
+            exit 1
+          fi
+
+      - name: Verify Linux binary does not dynamically link OpenSSL
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          path="target/${{ matrix.target }}/release/${{ matrix.cli_bin }}"
+          ldd "$path"
+          if ldd "$path" | grep -E 'lib(ssl|crypto)\.so'; then
+            echo "Unexpected dynamic OpenSSL dependency in $path" >&2
             exit 1
           fi
 

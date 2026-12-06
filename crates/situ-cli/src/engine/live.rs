@@ -73,6 +73,24 @@ pub(super) struct Store {
     when: Condition,
     #[serde(default)]
     stage: Option<String>,
+    #[serde(default)]
+    sensitive: bool,
+}
+impl Store {
+    pub(super) fn validate_static(&self, root: &Root, p: &Path) -> R<()> {
+        if !valid_id(&self.name)
+            || self.values.is_empty()
+            || !matches!(self.stage.as_deref(), None | Some("files" | "stores"))
+        {
+            return Err(err("E_STORE_DECLARATION", p));
+        }
+        if let Some(d) = &self.direction
+            && !matches!(d.as_str(), "one_way" | "two_way")
+        {
+            return Err(err("E_DIRECTION", p));
+        }
+        self.when.validate_static(root, p)
+    }
 }
 #[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -120,6 +138,16 @@ pub(super) struct Effect {
     #[serde(default)]
     when: Condition,
 }
+impl Effect {
+    pub(super) fn validate_static(&self, root: &Root, p: &Path) -> R<()> {
+        if !valid_id(&self.name)
+            || matches!(self.mode, Mode::OnInputChange) && self.watch.is_empty()
+        {
+            return Err(err("E_EFFECT_DECLARATION", p));
+        }
+        self.when.validate_static(root, p)
+    }
+}
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Mode {
@@ -149,6 +177,11 @@ pub(super) struct LedgerState {
     prune_meta: BTreeMap<String, removal::Meta>,
     #[serde(default)]
     cleanup_intents: BTreeMap<String, String>,
+    #[serde(default)]
+    cleanup_confirmed: BTreeMap<String, (String, bool)>,
+}
+pub(super) fn cleanup_intent_digest(id: &str, op_id: &str) -> String {
+    hash(&json!(["cleanup", id, op_id]))
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "target", rename_all = "snake_case")]
@@ -358,7 +391,7 @@ pub(super) fn health(e: &Env, r: &Root, l: &Ledger, selection: &[String]) -> R<V
                 };
                 checks.push(json!({"id":j.id,"status":status,"check":{"status":status}}));
             }
-            Err(Diagnostic(code, file, _)) => {
+            Err(Diagnostic(code, file, _, _)) => {
                 checks.push(json!({"id":j.id,"code":code,"file":file,"status":"blocked"}))
             }
         }
@@ -377,6 +410,21 @@ pub(super) fn confirm(
 ) -> R<()> {
     if expected.is_empty() {
         return Err(err("E_INTENT_CHANGED", &e.repo));
+    }
+    if let Some(op_id) = l.live.cleanup_intents.get(atom).cloned() {
+        let digest = cleanup_intent_digest(atom, &op_id);
+        if digest != expected || l.live.cleanup_confirmed.contains_key(atom) {
+            return Err(err("E_INTENT_CHANGED", &e.repo));
+        }
+        let committed = match outcome {
+            "committed" | "settled" => true,
+            "not_committed" => false,
+            _ => return Err(err("E_CONFIRM_OUTCOME", &e.repo)),
+        };
+        l.live
+            .cleanup_confirmed
+            .insert(atom.to_owned(), (expected.into(), committed));
+        return save(e, &r.repo_id, l);
     }
     if let Some(s) = l.live.stores.get_mut(atom) {
         s.confirm(outcome, expected, &e.repo)?;
@@ -453,7 +501,24 @@ impl Plan {
     pub(super) fn results(&self) -> Value {
         json!({"items":self.results,"warnings":self.warnings})
     }
-    pub(super) fn commit(
+    pub(super) fn commit_removals(
+        &mut self,
+        stages: &[&str],
+        e: &Env,
+        r: &Root,
+        l: &mut Ledger,
+        completed: &mut Vec<PathBuf>,
+    ) -> R<()> {
+        for stage in stages {
+            for item in self.removals.iter().filter(|i| i.stage == *stage) {
+                item.commit(e, r, l)?;
+                self.results.push(json!({"id":item.id,"status":"removed"}));
+                completed.push(PathBuf::from(&item.id));
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn commit_jobs(
         &mut self,
         e: &Env,
         r: &Root,
@@ -462,12 +527,89 @@ impl Plan {
         groups: &shared::Groups,
     ) -> R<()> {
         for stage in ["files", "stores", "activate"] {
-            for item in self.removals.iter().filter(|i| i.stage == stage) {
-                item.commit(e, r, l)?;
-                self.results.push(json!({"id":item.id,"status":"removed"}));
-                completed.push(PathBuf::from(&item.id));
-            }
-            for j in self.jobs.iter().filter(|j| j.stage == stage) {
+            let stage_jobs: Vec<&Job> = self.jobs.iter().filter(|j| j.stage == stage).collect();
+            let mut idx = 0;
+            while idx < stage_jobs.len() {
+                let j = stage_jobs[idx];
+                // Group contiguous native-store apply/retry jobs belonging to the same store
+                // into a single batch read+apply round trip.
+                if stage == "stores"
+                    && matches!(j.plugin.as_str(), "macos-defaults" | "dconf" | "win-reg")
+                    && matches!(j.decision, "apply" | "retry")
+                {
+                    let group_owner = plan::owner(&j.id);
+                    let mut end = idx + 1;
+                    while end < stage_jobs.len() {
+                        let next = stage_jobs[end];
+                        if next.plugin == j.plugin
+                            && plan::owner(&next.id) == group_owner
+                            && next.params == j.params
+                            && matches!(next.decision, "apply" | "retry")
+                        {
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if end - idx > 1 {
+                        let batch = &stage_jobs[idx..end];
+                        let conflicts: BTreeSet<String> = batch
+                            .iter()
+                            .flat_map(|job| job.conflicts.iter().cloned())
+                            .collect();
+                        if !conflicts.is_empty() {
+                            control::check_process_names(&conflicts, &j.dir)?;
+                        }
+                        let h = Host::new(e, r, j)?;
+                        for job in batch {
+                            h.check(job)?;
+                            let current = h.call(job, "describe", json!({}))?;
+                            if job.claims != plan::resolve_claims(job, e, &current)? {
+                                return Err(err("E_PLAN_CHANGED", &job.dir));
+                            }
+                        }
+                        let outcomes = store::commit_batch(batch, &h, l)?;
+                        for w in h.warnings.take() {
+                            if !self.warnings.contains(&w) {
+                                self.warnings.push(w);
+                            }
+                        }
+                        let mut first_err: Option<Diagnostic> = None;
+                        for (job, res) in batch.iter().zip(outcomes) {
+                            match res {
+                                Ok(()) => {
+                                    let status = if l
+                                        .live
+                                        .stores
+                                        .get(&job.id)
+                                        .is_some_and(|s| s.pending_activation)
+                                    {
+                                        "pending_activation"
+                                    } else {
+                                        "applied"
+                                    };
+                                    self.results.push(json!({"id": job.id, "status": status}));
+                                    completed.push(PathBuf::from(&job.id));
+                                }
+                                Err(diag) => {
+                                    self.results.push(json!({
+                                        "id": job.id,
+                                        "status": "failed",
+                                        "code": diag.0
+                                    }));
+                                    if first_err.is_none() {
+                                        first_err = Some(diag);
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(err_diag) = first_err {
+                            return Err(err_diag);
+                        }
+                        idx = end;
+                        continue;
+                    }
+                }
                 if matches!(
                     j.decision,
                     "apply" | "retry" | "resend" | "overlap" | "deferred"
@@ -490,7 +632,7 @@ impl Plan {
                         self.warnings.push(w);
                     }
                 }
-                if let Err(Diagnostic(code, _, _)) = &result {
+                if let Err(Diagnostic(code, _, _, _)) = &result {
                     self.results
                         .push(json!({"id":j.id,"status":"failed","code":code}));
                 }
@@ -512,10 +654,9 @@ impl Plan {
                         "applied"
                     };
                     self.results.push(json!({"id":j.id,"status":status}));
-                }
-                if !matches!(j.decision, "ok" | "skipped") {
                     completed.push(PathBuf::from(&j.id));
                 }
+                idx += 1;
             }
         }
         Ok(())

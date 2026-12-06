@@ -13,6 +13,7 @@ struct Change {
 pub(in crate::engine) struct Reverse {
     pub(in crate::engine) atoms: Vec<Value>,
     pub(in crate::engine) blocked: Vec<Value>,
+    pub(in crate::engine) diffs: Vec<Value>,
     changes: BTreeMap<PathBuf, Vec<Change>>,
 }
 impl Reverse {
@@ -122,14 +123,38 @@ pub(in crate::engine) fn reverse(
 ) -> R<Reverse> {
     let mut out = Reverse::default();
     let others = ledgers(e)?;
-    for mut j in stores(e, r, l, selection)? {
+    let all_jobs: Vec<Job> = stores(e, r, l, selection)?.collect();
+    let mut prefetched: BTreeMap<String, store::Read> = BTreeMap::new();
+    let mut groups: BTreeMap<(&str, String), Vec<&Job>> = BTreeMap::new();
+    for j in &all_jobs {
+        if matches!(j.plugin.as_str(), "macos-defaults" | "dconf" | "win-reg")
+            && l.live.stores.get(&j.id).is_none_or(|s| !s.unresolved())
+        {
+            groups
+                .entry((plan::owner(&j.id), j.params.to_string()))
+                .or_default()
+                .push(j);
+        }
+    }
+    for group in groups.into_values() {
+        if group.len() > 1
+            && let Ok(h) = Host::new(e, r, group[0])
+            && let Ok(batch) = store::read_many(&group, &h, l)
+        {
+            prefetched.extend(batch);
+        }
+    }
+    for mut j in all_jobs {
         let mut collect = || -> R<()> {
             let state = l.live.stores.get(&j.id).cloned().unwrap_or_default();
             if state.unresolved() {
                 return Err(err("E_STORE_OUTCOME_UNKNOWN", &j.dir));
             }
             let h = init(e, r, &mut j)?;
-            let obs = store::read(&j, &h, &state)?;
+            let obs = match prefetched.remove(&j.id) {
+                Some(r) => r,
+                None => store::read(&j, &h, &state)?,
+            };
             if obs.pending || state.pending_activation {
                 return Err(err("E_PENDING_ACTIVATION", &j.dir));
             }
@@ -176,6 +201,19 @@ pub(in crate::engine) fn reverse(
             }
             let path = j.dir.join("unit.toml");
             out.atoms.push(json!({"id":j.id,"manifest":path,"unit":j.id.split('/').next(),"base":state.base,"local":obs.hash,"repo":d,"action":if rewrite{"pull"}else{"record"},"claims":j.claims,"action_digest":j.action_digest,"auth_digest":j.auth_digest}));
+            if rewrite {
+                if j.declaration["sensitive"] == true {
+                    out.diffs.push(json!({"id": j.id, "redacted": true}));
+                } else {
+                    out.diffs.push(json!({
+                        "id": j.id,
+                        "key": key,
+                        "manifest": path,
+                        "repo_value": desired,
+                        "local_value": obs.value
+                    }));
+                }
+            }
             out.changes.entry(path).or_default().push(Change {
                 id: j.id.clone(),
                 index: j.declaration["index"]
@@ -190,7 +228,7 @@ pub(in crate::engine) fn reverse(
             });
             Ok(())
         };
-        if let Err(Diagnostic(code, file, _)) = collect() {
+        if let Err(Diagnostic(code, file, _, _)) = collect() {
             out.blocked.push(json!({"id":j.id,"code":code,"file":file}));
         }
     }

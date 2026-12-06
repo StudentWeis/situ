@@ -262,3 +262,56 @@ fn patch_if_missing_skip_defers_until_target_exists() {
     s.run(&["--json", "apply"], 0);
     assert!(!s.doc().exists());
 }
+
+#[test]
+fn block_allows_shell_herestring_and_ini_patch_preserves_comments_and_privacy() {
+    let s = Site::new();
+    let rc = s.home.join("zshrc");
+    let gitcfg = s.home.join("gitconfig");
+    fs::write(&gitcfg, "# top\n[user]\n\tname = Old\n\t; keep\n").unwrap();
+    s.unit(
+        r#"[[resources]]
+type='block'
+target='${home}/zshrc'
+marker='shell'
+content='read -r upper <<< "$input"'
+[[resources]]
+type='patch'
+format='ini'
+target='${home}/gitconfig'
+sensitive=true
+private=true
+[resources.set.user]
+name='New'
+email='new@example.com'
+"#,
+    );
+    let plan = s.run(&["--json", "plan", "--diff", "--prefer-repo", "u"], 0);
+    let diffs = plan["diffs"].as_array().unwrap();
+    assert!(
+        diffs
+            .iter()
+            .any(|d| d["target"] == gitcfg.to_str().unwrap() && d["redacted"] == true),
+        "{plan}"
+    );
+    assert!(
+        diffs.iter().any(|d| d["target"] == rc.to_str().unwrap()
+            && d["unified"]
+                .as_str()
+                .is_some_and(|u| u.contains("read -r upper <<<"))),
+        "{plan}"
+    );
+    assert!(!plan.to_string().contains("new@example.com"));
+    s.run(&["--json", "apply", "--prefer-repo", "u"], 0);
+    assert!(
+        fs::read_to_string(&rc)
+            .unwrap()
+            .contains("read -r upper <<< \"$input\"")
+    );
+    let updated = fs::read_to_string(&gitcfg).unwrap();
+    assert!(updated.contains("# top"));
+    assert!(updated.contains("; keep"));
+    assert!(updated.contains("\tname = New"));
+    assert!(updated.contains("\temail = new@example.com"));
+    assert!(situ_pal::is_private(&gitcfg).unwrap());
+}

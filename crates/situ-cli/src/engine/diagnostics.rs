@@ -25,6 +25,9 @@ struct ReadStamp {
 // File planning can read manifests on Rayon workers. Keep no manifest payload here.
 static READS: std::sync::Mutex<BTreeMap<PathBuf, ReadStamp>> =
     std::sync::Mutex::new(BTreeMap::new());
+pub(crate) fn clear_reads() {
+    READS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
 pub(crate) fn parse_manifest<T: serde::de::DeserializeOwned>(
     path: &Path,
     content: &str,
@@ -146,15 +149,34 @@ impl Sources {
             .as_ref()
     }
     fn sensitive(&mut self, v: &Value) -> Option<bool> {
-        let path = self.units.get(field(v, "unit")?)?.clone();
+        let id = field(v, "id").unwrap_or("");
+        let unit = field(v, "unit").or_else(|| id.split_once('/').map(|x| x.0))?;
+        let path = self.units.get(unit)?.clone();
         let home = self.home.clone();
         let doc = self.source(&path)?;
-        let r = resource(doc.as_item(), v, home.as_deref())?;
-        Some(
-            ["private", "sensitive"]
-                .iter()
-                .any(|k| r.get(*k).and_then(Item::as_bool) == Some(true)),
-        )
+        if let Some(r) = resource(doc.as_item(), v, home.as_deref()) {
+            return Some(
+                ["private", "sensitive"]
+                    .iter()
+                    .any(|k| r.get(*k).and_then(Item::as_bool) == Some(true)),
+            );
+        }
+        let mut parts = id.split('/');
+        if parts.next().is_some()
+            && parts.next() == Some("store")
+            && let Some(name) = parts.next()
+            && let Some(stores) = doc.as_item().get("stores")
+        {
+            let mut matched = (0..)
+                .map_while(|i| stores.get(i))
+                .filter(|r| r.get("name").and_then(Item::as_str) == Some(name));
+            let decl = matched.next()?;
+            if matched.next().is_some() {
+                return None;
+            }
+            return Some(decl.get("sensitive").and_then(Item::as_bool) == Some(true));
+        }
+        None
     }
     fn store_can_pull(&mut self, id: &str) -> Option<bool> {
         let mut parts = id.split('/');
@@ -181,8 +203,7 @@ impl Sources {
         Some(
             decl.get("direction")
                 .and_then(Item::as_str)
-                .map_or(default, |d| d == "two_way")
-                && decl.get("when").is_none(),
+                .map_or(default, |d| d == "two_way"),
         )
     }
     fn deferred(&mut self) -> Vec<Value> {
@@ -396,7 +417,7 @@ fn preview_args(cli: &Cli, v: &Value, atom: Option<&str>, cmd: &[&str]) -> Vec<S
     let mut a = argv(cli, atom, cmd);
     let unit = field(v, "unit").or_else(|| field(v, "id")?.split_once('/').map(|p| p.0));
     let units: &[String] = match &cli.command {
-        Command::Plan { units }
+        Command::Plan { units, .. }
         | Command::Status { units }
         | Command::Apply { units, .. }
         | Command::Pull { units, .. }
@@ -498,13 +519,16 @@ fn remedies(cli: &Cli, v: &Value, sources: Option<&mut Sources>) -> Vec<Value> {
                 );
             }
         }
-        "E_STORE_OUTCOME_UNKNOWN" | "E_EFFECT_OUTCOME_UNKNOWN" => {
+        "E_STORE_OUTCOME_UNKNOWN" | "E_EFFECT_OUTCOME_UNKNOWN" | "E_CLEANUP_OUTCOME_UNKNOWN" => {
             if let (Some(id), Some(d)) = (
                 id,
                 field(&v["evidence"], "intent_digest").or_else(|| field(v, "intent_digest")),
             ) {
                 for side in [
-                    if code == "E_STORE_OUTCOME_UNKNOWN" {
+                    if code == "E_STORE_OUTCOME_UNKNOWN"
+                        || (code == "E_CLEANUP_OUTCOME_UNKNOWN"
+                            && id.split('/').nth(1) == Some("store"))
+                    {
                         "committed"
                     } else {
                         "settled"
@@ -560,8 +584,10 @@ fn approval(cli: &Cli, out: &Value, status: u8) -> Option<Value> {
     }
     let d = field(out, "plan_digest")?;
     let (cmd, units, drift) = match &cli.command {
-        Command::Plan { units } => ("apply", units, false),
-        Command::PullDiff { units, only_drift } => ("pull", units, *only_drift),
+        Command::Plan { units, .. } => ("apply", units, false),
+        Command::PullDiff {
+            units, only_drift, ..
+        } => ("pull", units, *only_drift),
         Command::Watch { units, .. } => ("pull", units, true),
         _ => return None,
     };
@@ -800,6 +826,7 @@ fn collect(
             out,
             &[
                 "code",
+                "io_kind",
                 "file",
                 "origin",
                 "resource",

@@ -1,6 +1,7 @@
 use super::*;
 use std::{borrow::Cow, io};
 use winreg::{RegKey, RegValue, enums::*};
+
 fn missing<T>(r: io::Result<T>) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
@@ -38,9 +39,11 @@ fn decode(v: RegValue) -> Result<V> {
         }
         REG_MULTI_SZ => {
             let u = units(b)?;
-            let u = u.strip_suffix(&[0, 0]).context("E_STORE_TYPE")?;
             let mut x = Vec::new();
-            if !u.is_empty() {
+            if u.is_empty() || u == [0] || u == [0, 0] {
+                // Empty REG_MULTI_SZ may be stored as 0, 1, or 2 NUL UTF-16 code units.
+            } else {
+                let u = u.strip_suffix(&[0, 0]).context("E_STORE_TYPE")?;
                 for s in u.split(|c| *c == 0) {
                     ensure!(!s.is_empty(), "E_STORE_TYPE");
                     x.push(String::from_utf16(s)?);
@@ -102,33 +105,82 @@ fn encode(v: &V) -> Result<RegValue<'static>> {
         vtype: t,
     })
 }
-pub(super) fn access(loc: &str, key: &str, v: Option<&V>) -> Result<V> {
+
+fn split_hkcu(loc: &str) -> Result<(RegKey, &str)> {
     let (h, k) = loc.split_once('\\').context("E_STORE_PATH")?;
-    let root = RegKey::predef(match h {
-        "HKCU" => HKEY_CURRENT_USER,
-        _ => bail!("E_STORE_PATH"),
-    });
-    match v {
-        None => {
-            let Some(k) = missing(root.open_subkey_with_flags(k, KEY_QUERY_VALUE))? else {
-                return Ok(V::Null);
-            };
-            missing(k.get_raw_value(key))?
-                .map(decode)
-                .transpose()
-                .map(|v| v.unwrap_or(V::Null))
+    ensure!(h == "HKCU", "E_STORE_PATH");
+    Ok((RegKey::predef(HKEY_CURRENT_USER), k))
+}
+
+fn read_value(subkey: Option<&RegKey>, key: &str) -> Result<V> {
+    let Some(k) = subkey else {
+        return Ok(V::Null);
+    };
+    missing(k.get_raw_value(key))?
+        .map(decode)
+        .transpose()
+        .map(|v| v.unwrap_or(V::Null))
+}
+
+pub(super) fn read_batch(loc: &str, keys: &[&str]) -> Result<Vec<V>> {
+    let (root, sub) = split_hkcu(loc)?;
+    let handle = missing(root.open_subkey_with_flags(sub, KEY_QUERY_VALUE))?;
+    keys.iter()
+        .map(|k| read_value(handle.as_ref(), k))
+        .collect()
+}
+
+pub(super) fn apply_batch(loc: &str, items: &[V]) -> Result<Vec<V>> {
+    let (root, sub) = split_hkcu(loc)?;
+    let mut replies = Vec::with_capacity(items.len());
+    let mut stop = false;
+    for item in items {
+        let k = key_field("win-reg", item)?;
+        let id = &item["op_id"];
+        if stop {
+            replies.push(json!({"key": k, "op_id": id, "outcome": "not_committed"}));
+            continue;
         }
-        Some(V::Null) => {
-            if let Some(k) = missing(root.open_subkey_with_flags(k, KEY_SET_VALUE))? {
-                missing(k.delete_value(key))?;
+        let current = match missing(root.open_subkey_with_flags(sub, KEY_QUERY_VALUE))
+            .and_then(|h| read_value(h.as_ref(), k))
+        {
+            Ok(v) => v,
+            Err(_) => {
+                replies.push(json!({"key": k, "op_id": id, "outcome": "not_committed", "code": "E_STORE_READ"}));
+                stop = true;
+                continue;
             }
-            Ok(V::Null)
+        };
+        if current != item["expected"] {
+            replies.push(
+                json!({"key": k, "op_id": id, "outcome": "not_committed", "activation": "active"}),
+            );
+            stop = true;
+            continue;
         }
-        Some(v) => {
-            let raw = encode(v)?;
-            let (k, _) = root.create_subkey_with_flags(k, KEY_SET_VALUE)?;
-            k.set_raw_value(key, &raw)?;
-            Ok(V::Null)
-        }
+        let v = &item["value"];
+        let write_result: Result<()> = (|| {
+            if v.is_null() {
+                if let Some(handle) = missing(root.open_subkey_with_flags(sub, KEY_SET_VALUE))? {
+                    missing(handle.delete_value(k))?;
+                }
+            } else {
+                let raw = encode(v)?;
+                let (handle, _) = root.create_subkey_with_flags(sub, KEY_SET_VALUE)?;
+                handle.set_raw_value(k, &raw)?;
+            }
+            let after = missing(root.open_subkey_with_flags(sub, KEY_QUERY_VALUE))
+                .and_then(|h| read_value(h.as_ref(), k))?;
+            ensure!(after == *v, "E_STORE_VERIFY");
+            Ok(())
+        })();
+        let outcome = if write_result.is_ok() {
+            "committed"
+        } else {
+            stop = true;
+            "unknown"
+        };
+        replies.push(json!({"key": k, "op_id": id, "outcome": outcome, "activation": "active"}));
     }
+    Ok(replies)
 }

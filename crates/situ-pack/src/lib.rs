@@ -6,11 +6,13 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FILES: usize = 8192;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Immutable, bounded input. Lua evaluates these exact bytes, never a second file read.
 #[derive(Default)]
@@ -131,6 +133,8 @@ pub struct Spec {
 #[serde(deny_unknown_fields)]
 pub struct Locked {
     pub src: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub rev: String,
     pub tree_hash: String,
 }
@@ -173,12 +177,27 @@ impl Lockfile {
         }
         Ok(l)
     }
+    /// Validate lock entries against declared specs regardless of declaration order.
     pub fn validate(&self, specs: &[Spec]) -> Result<()> {
         ensure!(
-            self.plugins.len() == specs.len()
-                && self.plugins.iter().zip(specs).all(|(p, s)| p.src == s.src),
+            self.plugins.len() == specs.len(),
             "manifest/lock mismatch; run plugin update"
         );
+        let locked_by_src: BTreeMap<&str, &Locked> =
+            self.plugins.iter().map(|p| (p.src.as_str(), p)).collect();
+        let mut seen = BTreeSet::new();
+        for spec in specs {
+            ensure!(seen.insert(spec.src.as_str()), "duplicate plugin source");
+            let Some(pin) = locked_by_src.get(spec.src.as_str()) else {
+                bail!("manifest/lock mismatch; run plugin update");
+            };
+            if let Some(v) = &pin.version {
+                ensure!(
+                    v == &spec.version,
+                    "manifest/lock version mismatch; run plugin update"
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -294,14 +313,19 @@ impl Cache {
         if !update && let Some(l) = &old {
             l.validate(specs)?;
         }
+        let old_by_src: BTreeMap<&str, &Locked> = old
+            .iter()
+            .flat_map(|l| l.plugins.iter())
+            .map(|p| (p.src.as_str(), p))
+            .collect();
         let mut result = Lockfile::default();
         let mut seen = BTreeSet::new();
-        for (i, spec) in specs.iter().enumerate() {
+        for spec in specs {
             ensure!(seen.insert(&spec.src), "duplicate plugin source");
             let pin = if update {
                 None
             } else {
-                old.as_ref().map(|l| &l.plugins[i])
+                old_by_src.get(spec.src.as_str()).copied()
             };
             if let Some(p) = pin
                 && self.root.join(p.rel()?).try_exists()?
@@ -329,12 +353,29 @@ impl Cache {
                 spec.src.starts_with("https://"),
                 "expected HTTPS or absolute local git source"
             );
+            let started = Instant::now();
+            let mut callbacks = git2::RemoteCallbacks::new();
+            callbacks.credentials(|url, username, allowed| {
+                if allowed.is_user_pass_plaintext()
+                    && let Ok(cfg) = git2::Config::open_default()
+                    && let Ok(cred) = git2::Cred::credential_helper(&cfg, url, username)
+                {
+                    return Ok(cred);
+                }
+                git2::Cred::default()
+            });
+            callbacks.transfer_progress(move |_| started.elapsed() <= FETCH_TIMEOUT);
+            let mut fetch_opts = git2::FetchOptions::new();
+            fetch_opts.remote_callbacks(callbacks);
             git2::build::RepoBuilder::new()
                 .bare(true)
+                .fetch_options(fetch_opts)
                 .clone(&spec.src, &tmp.path().join("git"))?
         };
         let commit = if let Some(p) = pin {
             r.find_commit(git2::Oid::from_str(&p.rev)?)?
+        } else if hex(&spec.version, 40) {
+            r.find_commit(git2::Oid::from_str(&spec.version)?)?
         } else {
             let mut resolved = None;
             for prefix in ["refs/tags/", "refs/heads/", "refs/remotes/origin/"] {
@@ -349,18 +390,21 @@ impl Cache {
                     Err(e) => return Err(e.into()),
                 }
             }
-            resolved.context("tag or branch not found")?
+            resolved.context("tag, branch, or commit not found")?
         };
         let out = tmp.path().join("tree");
         fs::create_dir(&out)?;
         export(&r, &commit.tree()?, &out, 0, &mut (0, 0))?;
         let p = Locked {
             src: spec.src.clone(),
+            version: Some(spec.version.clone()),
             rev: commit.id().to_string(),
             tree_hash: tree_digest(&out)?,
         };
         ensure!(
-            pin.is_none_or(|old| old == &p),
+            pin.is_none_or(|old| old.src == p.src
+                && old.rev == p.rev
+                && old.tree_hash == p.tree_hash),
             "fetched pack differs from lock"
         );
         let dest = self.root.join(p.rel()?);
@@ -376,8 +420,24 @@ impl Cache {
     }
     /// Reads *all* registered locks before removing anything. Missing registrations are not evidence of disuse.
     pub fn clean(&self, extra_repositories: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        self.clean_with_options(extra_repositories, false)
+    }
+    /// Clean unreferenced plugin snapshots. When `prune_missing` is true, registered
+    /// repository paths that no longer exist on disk are dropped from `.repositories.json`.
+    pub fn clean_with_options(
+        &self,
+        extra_repositories: &[PathBuf],
+        prune_missing: bool,
+    ) -> Result<Vec<PathBuf>> {
         let _lock = self.lock()?;
-        let mut repos = self.registered()?;
+        let mut registered = self.registered()?;
+        let mut pruned_repos = false;
+        if prune_missing {
+            let before = registered.len();
+            registered.retain(|r| r.exists());
+            pruned_repos = registered.len() != before;
+        }
+        let mut repos = registered.clone();
         for repo in extra_repositories {
             if !repos.contains(repo) && !repo.join("situ-lock.json").try_exists()? {
                 // An existing manifest with no Git plugins needs no lockfile. A missing or
@@ -424,6 +484,9 @@ impl Cache {
         }
         for p in &removed {
             fs::remove_dir_all(p)?;
+        }
+        if pruned_repos {
+            persist(&self.root.join(".repositories.json"), &registered)?;
         }
         Ok(removed)
     }

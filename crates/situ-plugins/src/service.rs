@@ -12,7 +12,6 @@ mod wintask;
 
 struct Service<'a> {
     name: &'a str,
-    #[cfg(not(target_os = "macos"))]
     origin: &'a str,
     #[cfg(not(target_os = "linux"))]
     repo: PathBuf,
@@ -37,7 +36,6 @@ impl<'a> Service<'a> {
         let home = Path::new(field(r, "home")?).canonicalize()?;
         Ok(Self {
             name,
-            #[cfg(not(target_os = "macos"))]
             origin,
             #[cfg(not(target_os = "linux"))]
             repo,
@@ -70,9 +68,9 @@ pub(super) fn call(plugin: &str, m: &str, r: &V) -> Result<V> {
     let s = Service::from_req(r)?;
     match plugin {
         #[cfg(target_os = "macos")]
-        "launchd" => launchd::dispatch(&s, m, &r["params"]),
+        "launchd" => launchd::dispatch(&s, m, r),
         #[cfg(target_os = "linux")]
-        "systemd-user" => systemd::dispatch(&s, m),
+        "systemd-user" => systemd::dispatch(&s, m, &r["params"]),
         #[cfg(windows)]
         "win-task" => wintask::dispatch(&s, m),
         _ => bail!("E_PLUGIN_PLATFORM"),

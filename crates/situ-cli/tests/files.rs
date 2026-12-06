@@ -337,3 +337,111 @@ fn update_does_not_break_hardlinks() {
     assert_eq!(s.run(&s.repo, &["apply"], 3)["code"], "E_TARGET_HARDLINK");
     assert_eq!(fs::read(s.home.join("alias")).unwrap(), b"initial\n");
 }
+
+#[test]
+fn template_escaping_file_glob_default_direction_and_persistent_profile() {
+    let s = Site::new();
+    fs::write(
+        s.repo.join("situ.toml"),
+        r#"repo_id='demo'
+[defaults]
+direction='two_way'
+[features]
+optional=['work']
+[profiles.office]
+features=['work']
+[profiles.office.vars]
+greeting='hello-office'
+[units]
+u='u'
+"#,
+    )
+    .unwrap();
+    let tree = s.repo.join("u/tree/sub");
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(tree.join("a.txt"), "alpha\n").unwrap();
+    fs::write(s.repo.join("u/regular.txt"), "initial\n").unwrap();
+    fs::write(
+        s.repo.join("u/tmpl"),
+        "echo $$ ${greeting} $${PATH} ${os}\n",
+    )
+    .unwrap();
+    fs::write(
+        s.repo.join("u/unit.toml"),
+        r#"[unit]
+name='u'
+[[resources]]
+type='link'
+source='src'
+target='${home}/linked'
+[[resources]]
+type='file'
+template='tmpl'
+target='${home}/rendered.sh'
+direction='one_way'
+when={os=['unix'], feature='work'}
+on_remove='prune'
+[[resources]]
+type='file'
+source_glob='tree/**/*.txt'
+target_dir='${home}/copied'
+direction='one_way'
+on_remove='prune'
+[[resources]]
+type='file'
+source='regular.txt'
+target='${home}/regular'
+when={os=['unix']}
+"#,
+    )
+    .unwrap();
+
+    // Activate persistent profile and apply.
+    let prof = s.run(&s.repo, &["profile", "set", "office"], 0);
+    assert_eq!(prof["active_profile"], "office");
+    s.run(&s.repo, &["apply"], 0);
+
+    // Default direction='two_way' does not break links.
+    assert!(s.home.join("linked").is_symlink());
+    // Escaped $${PATH} becomes literal ${PATH}, $$ stays $$, vars expand.
+    let rendered = fs::read_to_string(s.home.join("rendered.sh")).unwrap();
+    assert!(
+        rendered.starts_with("echo $$ hello-office ${PATH} "),
+        "{rendered}"
+    );
+    // File source_glob copies files into target_dir.
+    assert_eq!(
+        fs::read_to_string(s.home.join("copied/sub/a.txt")).unwrap(),
+        "alpha\n"
+    );
+    // Non-private regular files inherit umask instead of forced 0o600.
+    let baseline = s.home.join("umask-probe");
+    fs::write(&baseline, b"x").unwrap();
+    assert_eq!(
+        fs::metadata(s.home.join("regular"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        fs::metadata(&baseline).unwrap().permissions().mode() & 0o777
+    );
+    // two_way pull works even when resource declares when={os=['unix']}.
+    fs::write(s.home.join("regular"), "edited-locally\n").unwrap();
+    let diff = s.run(&s.repo, &["pull-diff", "--only-drift", "--diff"], 0);
+    assert!(
+        diff["diffs"][0]["unified"]
+            .as_str()
+            .is_some_and(|u| u.contains("+edited-locally")),
+        "{diff}"
+    );
+    s.run(&s.repo, &["pull", "--only-drift"], 0);
+    assert_eq!(
+        fs::read_to_string(s.repo.join("u/regular.txt")).unwrap(),
+        "edited-locally\n"
+    );
+
+    // Clearing persistent profile prunes resources gated on its feature (not skipped as temporary).
+    s.run(&s.repo, &["profile", "clear"], 0);
+    s.run(&s.repo, &["apply"], 0);
+    assert!(!s.home.join("rendered.sh").exists());
+}

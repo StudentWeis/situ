@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-tempfile = "3"
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process", "fs"] }
@@ -17,7 +17,7 @@ rustix = { version = "1", features = ["process", "fs"] }
 unicode-normalization = "0.1"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Security", "Win32_Foundation"] }
 file-id = "0.2"
 known-folders = "1.4"
 dunce = "1"

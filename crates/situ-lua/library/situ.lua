@@ -20,10 +20,12 @@
 ---@field message string
 ---@field origin table?
 ---@class situ.InspectResponse
----@field status 'ok'|'pending'|'activating'|'skipped'|'blocked'
+---@field status 'ok'|'pending'|'activating'|'deferred'|'skipped'|'blocked'
 ---@field previous_attempt 'unknown'|'not_committed'|'settled'|'in_flight'|nil
 ---@field warnings situ.Warning[]?
 ---@field reason string?
+---@field after string?
+---@field evidence table?
 ---@class situ.ApplyResponse
 ---@field committed boolean
 ---@field settled boolean?
@@ -41,7 +43,8 @@
 ---@field stderr string
 ---@class situ.Claim
 ---@field kind 'tree'|'file'|'link'|'service'|'key'
----@field param string
+---@field param string?
+---@field target string?
 ---@class situ.Effector
 ---@field params_schema table
 ---@field claims situ.Claim[]

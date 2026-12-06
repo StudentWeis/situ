@@ -250,23 +250,8 @@ impl Runner for NativeRunner {
         let mut cmd = if r.shim {
             #[cfg(windows)]
             {
-                use known_folders::{KnownFolder, get_known_folder_path};
-                use std::os::windows::process::CommandExt;
-                let shell = get_known_folder_path(KnownFolder::System)
-                    .ok_or_else(|| anyhow::anyhow!("Windows system directory unavailable"))?
-                    .join("cmd.exe");
-                let mut c = Command::new(shell);
-                let line = std::iter::once(
-                    r.program
-                        .to_str()
-                        .ok_or_else(|| anyhow::anyhow!("non-UTF8 shim path"))?,
-                )
-                .chain(r.args.iter().map(String::as_str))
-                .map(|s| format!("\"{s}\""))
-                .collect::<Vec<_>>()
-                .join(" ");
-                c.raw_arg(format!("/d /v:off /s /c \"{line}\""));
-                c
+                let args: Vec<&str> = r.args.iter().map(String::as_str).collect();
+                situ_pal::cmd_shim(&r.program, &args)?
             }
             #[cfg(not(windows))]
             {
@@ -349,12 +334,13 @@ pub(crate) fn commands<'s, 'e: 's>(
             && std::iter::once(
                 program
                     .to_str()
+                    .map(|s| s.strip_prefix(r"\\?\").unwrap_or(s))
                     .ok_or_else(|| error("invalid wrapper path"))?,
             )
             .chain(args.iter().map(String::as_str))
             .any(|s| {
                 !s.chars()
-                    .all(|c| c.is_alphanumeric() || " -_.:/\\=@,+".contains(c))
+                    .all(|c| c.is_ascii_alphanumeric() || " -_.:/\\=@,+".contains(c))
             })
         {
             return Err(error("unsafe wrapper argument"));
