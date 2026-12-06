@@ -17,10 +17,47 @@ use std::{
 
 type R<T> = Result<T, Diagnostic>;
 fn err(code: &'static str, p: &Path) -> Diagnostic {
-    Diagnostic(code, p.into(), 3)
+    Diagnostic(code, p.into(), 3, None)
+}
+fn io_kind_name(kind: io::ErrorKind) -> &'static str {
+    use io::ErrorKind::*;
+    match kind {
+        NotFound => "not_found",
+        PermissionDenied => "permission_denied",
+        AlreadyExists => "already_exists",
+        WouldBlock => "would_block",
+        InvalidInput => "invalid_input",
+        InvalidData => "invalid_data",
+        TimedOut => "timed_out",
+        Interrupted => "interrupted",
+        Unsupported => "unsupported",
+        UnexpectedEof => "unexpected_eof",
+        OutOfMemory => "out_of_memory",
+        _ => "other",
+    }
 }
 fn disk<T>(v: io::Result<T>, p: &Path) -> R<T> {
-    v.map_err(|_| Diagnostic("E_IO", p.into(), 1))
+    v.map_err(|e| {
+        let msg = e.to_string();
+        for (code, status) in [
+            ("E_TARGET_CHANGED", 3),
+            ("E_TARGET_HARDLINK", 3),
+            ("E_TARGET_TYPE", 3),
+            ("E_OWNER_CONFLICT", 3),
+            ("E_WIN_SYMLINK_PRIVILEGE", 3),
+            ("E_TARGET_LOCKED", 1),
+            ("E_TARGET_ACL", 1),
+            ("E_TARGET_IDENTITY", 1),
+            ("E_WIN_JUNCTION", 1),
+            ("E_PROCESS_PROBE", 1),
+            ("E_PROCESS_TIMEOUT", 1),
+        ] {
+            if msg.starts_with(code) {
+                return Diagnostic(code, p.into(), status, None);
+            }
+        }
+        Diagnostic("E_IO", p.into(), 1, Some(io_kind_name(e.kind())))
+    })
 }
 fn digest(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
@@ -78,28 +115,59 @@ struct StrictIdentity {
 struct Condition {
     #[serde(default)]
     os: Vec<String>,
+    #[serde(default)]
+    arch: Vec<String>,
     feature: Option<String>,
+    #[serde(default)]
+    features: Vec<String>,
+    #[serde(default)]
+    not_feature: Option<String>,
 }
 impl Condition {
-    fn enabled(&self, root: &Root, ledger: &Ledger, p: &Path) -> R<bool> {
+    fn validate_static(&self, root: &Root, p: &Path) -> R<()> {
         if self
             .os
             .iter()
-            .any(|o| !matches!(o.as_str(), "macos" | "linux" | "windows"))
+            .any(|o| !matches!(o.as_str(), "macos" | "linux" | "windows" | "unix"))
         {
             return Err(err("E_PLATFORM", p));
         }
-        let platform = self.os.is_empty() || self.os.iter().any(|o| o == std::env::consts::OS);
-        let Some(f) = &self.feature else {
-            return Ok(platform);
-        };
-        if !root.features.optional.contains(f) && !root.features.required.contains(f) {
-            return Err(err("E_FEATURE_UNKNOWN", p));
+        if self.arch.iter().any(|a| {
+            !matches!(
+                a.as_str(),
+                "x86_64" | "aarch64" | "x86" | "arm" | "riscv64" | "powerpc64" | "s390x"
+            )
+        }) {
+            return Err(err("E_PLATFORM", p));
         }
-        Ok(platform
-            && (root.features.required.contains(f)
+        for f in self
+            .feature
+            .iter()
+            .chain(&self.features)
+            .chain(&self.not_feature)
+        {
+            if !root.features.optional.contains(f) && !root.features.required.contains(f) {
+                return Err(err("E_FEATURE_UNKNOWN", p));
+            }
+        }
+        Ok(())
+    }
+    fn enabled(&self, root: &Root, ledger: &Ledger, p: &Path) -> R<bool> {
+        self.validate_static(root, p)?;
+        let platform = self.os.is_empty()
+            || self
+                .os
+                .iter()
+                .any(|o| o == std::env::consts::OS || (o == "unix" && cfg!(unix)));
+        let arch_ok = self.arch.is_empty() || self.arch.iter().any(|a| a == std::env::consts::ARCH);
+        let is_on = |f: &String| {
+            root.features.required.contains(f)
                 || ledger.enabled_features.contains(f)
-                || root.transient_features.contains(f)))
+                || root.transient_features.contains(f)
+        };
+        let required_ok = self.feature.iter().chain(&self.features).all(is_on);
+        let negated_ok = self.not_feature.as_ref().is_none_or(|f| !is_on(f));
+        Ok(platform && arch_ok && required_ok && negated_ok)
     }
 }
 #[derive(Default, Deserialize, schemars::JsonSchema)]
@@ -192,6 +260,8 @@ struct Ledger {
     live: live::LedgerState,
     #[serde(default)]
     enabled_features: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_profile: Option<String>,
     writer_worktree: PathBuf,
     files: BTreeMap<PathBuf, Atom>,
     #[serde(default)]
@@ -295,7 +365,8 @@ fn lock(env: &Env) -> R<File> {
         o.mode(0o600);
     }
     let f = disk(o.open(&p), &p)?;
-    f.try_lock().map_err(|_| Diagnostic("E_LOCKED", p, 1))?;
+    f.try_lock()
+        .map_err(|_| Diagnostic("E_LOCKED", p, 1, None))?;
     Ok(f)
 }
 fn ledgers(env: &Env) -> R<BTreeMap<String, Ledger>> {
@@ -362,7 +433,60 @@ struct Row {
     prior_mode: Option<u32>,
     pull_source: bool,
     backup: bool,
+    #[serde(skip)]
+    private: bool,
+    #[serde(skip)]
+    sensitive: bool,
     conflict_processes: Vec<String>,
+}
+impl Row {
+    fn diff_entry(&self) -> Option<Value> {
+        if !matches!(self.action, "publish" | "prune") {
+            return None;
+        }
+        if self.sensitive || self.private {
+            return Some(json!({"target": self.target, "redacted": true}));
+        }
+        match self.kind {
+            Kind::Link => {
+                let current_target = fs::read_link(&self.target).ok();
+                Some(json!({
+                    "target": self.target,
+                    "kind": "link",
+                    "from": current_target,
+                    "to": if self.action == "prune" { Value::Null } else { json!(self.source) }
+                }))
+            }
+            Kind::File => {
+                let before = if self.materialize.is_none() && self.local.is_some() {
+                    fs::read(&self.target)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let after = if self.action == "prune" {
+                    String::new()
+                } else {
+                    match std::str::from_utf8(&self.payload) {
+                        Ok(s) => s.to_owned(),
+                        Err(_) => {
+                            return Some(json!({"target": self.target, "binary": true}));
+                        }
+                    }
+                };
+                situ_core::diff::unified(
+                    &format!("local:{}", self.target.display()),
+                    &format!("planned:{}", self.target.display()),
+                    &before,
+                    &after,
+                    3,
+                )
+                .map(|unified| json!({"target": self.target, "unified": unified}))
+            }
+        }
+    }
 }
 fn current(p: &Path, k: Kind) -> R<Option<Vec<u8>>> {
     let Some(m) = metadata(p)? else {
@@ -482,11 +606,11 @@ fn compile_files(
                     if !r.when.enabled(root, ledger, &manifest_path)? {
                         continue;
                     }
-                    let direction = r
-                        .direction
-                        .as_deref()
-                        .or(root.defaults.direction.as_deref())
-                        .unwrap_or("one_way");
+                    let direction = match r.direction.as_deref() {
+                        Some(d) => d,
+                        None if r.kind == Kind::Link => "one_way",
+                        None => root.defaults.direction.as_deref().unwrap_or("one_way"),
+                    };
                     if !matches!(direction, "one_way" | "two_way")
                         || (r.kind == Kind::Link && direction == "two_way")
                     {
@@ -637,6 +761,8 @@ fn compile_files(
                             prior_mode,
                             pull_source,
                             backup: r.backup && !r.sensitive && !r.private && materialize.is_none(),
+                            private: r.private,
+                            sensitive: r.sensitive,
                             materialize,
                             junction: r.windows_dir_link.is_some(),
                             conflict_processes: unit.unit.conflict_processes.clone(),
@@ -741,6 +867,8 @@ fn compile_files(
             prior_mode: None,
             pull_source: false,
             backup: false,
+            private: false,
+            sensitive: false,
             materialize: None,
             junction: false,
             conflict_processes: vec![],
@@ -773,7 +901,7 @@ fn compile_files(
     Ok((rows, groups, issues))
 }
 
-pub(super) use diagnostics::{parse_manifest, report};
+pub(super) use diagnostics::{clear_reads, parse_manifest, report};
 pub(super) fn schema(kind: ManifestKind) -> Value {
     match kind {
         ManifestKind::Protocol => situ_protocol::schema(),
@@ -782,6 +910,7 @@ pub(super) fn schema(kind: ManifestKind) -> Value {
     }
 }
 pub(super) fn validate(repo: &Path) -> R<(Value, u8)> {
+    diagnostics::clear_reads();
     let repo = disk(repo.canonicalize(), repo)?;
     let path = repo.join("situ.toml");
     let root: Root = manifest(&repo, &path)?;
@@ -789,20 +918,58 @@ pub(super) fn validate(repo: &Path) -> R<(Value, u8)> {
     if !valid_id(&root.repo_id) {
         issues.push(json!({"code":"E_REPO_ID","file":path}));
     }
+    if root
+        .defaults
+        .direction
+        .as_deref()
+        .is_some_and(|d| !matches!(d, "one_way" | "two_way"))
+    {
+        issues.push(json!({"code":"E_DIRECTION_UNSUPPORTED","file":path}));
+    }
     if !root.features.required.is_disjoint(&root.features.optional) {
         issues.push(json!({"code":"E_FEATURE_DUPLICATE","file":path}));
     }
+    for profile in root.profiles.values() {
+        for f in &profile.features {
+            if !root.features.optional.contains(f) && !root.features.required.contains(f) {
+                issues.push(json!({"code":"E_FEATURE_UNKNOWN","file":path}));
+            }
+        }
+    }
+    let mut seen_targets: BTreeSet<String> = BTreeSet::new();
     for (name, dir) in &root.units {
-        let path = repo.join(dir).join("unit.toml");
+        let unit_dir = repo.join(dir);
+        let path = unit_dir.join("unit.toml");
         match manifest::<Unit>(&repo, &path) {
-            Err(Diagnostic(code, file, _)) => issues.push(json!({"code":code,"file":file})),
+            Err(Diagnostic(code, file, _, _)) => issues.push(json!({"code":code,"file":file})),
             Ok(unit) => {
                 if unit.unit.name != *name {
                     issues.push(json!({"code":"E_UNIT_NAME","file":path}));
                 }
+                if let Err(Diagnostic(code, _, _, _)) = unit.unit.when.validate_static(&root, &path)
+                {
+                    issues.push(json!({"code":code,"file":path}));
+                }
                 for (i, r) in unit.resources.iter().enumerate() {
-                    let code = match r {
-                        shared::Declaration::Fragment(f) => f.static_error(),
+                    let mut push_err = |code: &'static str| {
+                        issues.push(json!({"code":code,"file":path,"resource":i}));
+                    };
+                    match r {
+                        shared::Declaration::Fragment(f) => {
+                            if let Some(code) = f.static_error() {
+                                push_err(code);
+                            }
+                            if let Err(Diagnostic(code, _, _, _)) =
+                                f.condition().validate_static(&root, &path)
+                            {
+                                push_err(code);
+                            }
+                            if let Err(Diagnostic(code, _, _, _)) =
+                                f.target_spec().validate_static(&path)
+                            {
+                                push_err(code);
+                            }
+                        }
                         shared::Declaration::Whole(r) => {
                             if [&r.source, &r.source_glob, &r.content, &r.template]
                                 .iter()
@@ -816,17 +983,77 @@ pub(super) fn validate(repo: &Path) -> R<(Value, u8)> {
                                         || r.mode.is_some()
                                         || r.private
                                         || r.backup))
-                                || (r.source_glob.is_some() && r.kind != Kind::Link)
                                 || (r.source.is_some() && r.target.is_none())
                             {
-                                Some("E_RESOURCE_SOURCE")
-                            } else {
-                                None
+                                push_err("E_RESOURCE_SOURCE");
+                                continue;
+                            }
+                            if let Err(Diagnostic(code, _, _, _)) =
+                                r.when.validate_static(&root, &path)
+                            {
+                                push_err(code);
+                            }
+                            if let Some(dir_str) = &r.direction
+                                && (!matches!(dir_str.as_str(), "one_way" | "two_way")
+                                    || (r.kind == Kind::Link && dir_str == "two_way"))
+                            {
+                                push_err("E_DIRECTION");
+                            }
+                            if let Err(Diagnostic(code, _, _, _)) =
+                                control::requested_mode(r, &path)
+                            {
+                                push_err(code);
+                            }
+                            if let Some(w) = &r.windows_dir_link
+                                && (r.kind != Kind::Link || w != "junction")
+                            {
+                                push_err("E_LINK_POLICY");
+                            }
+                            if let Some(t) = r.target.as_ref().or(r.target_dir.as_ref()) {
+                                if let Err(Diagnostic(code, _, _, _)) = t.validate_static(&path) {
+                                    push_err(code);
+                                } else if r.when.os.is_empty()
+                                    && r.when.arch.is_empty()
+                                    && r.when.feature.is_none()
+                                    && r.when.features.is_empty()
+                                    && r.when.not_feature.is_none()
+                                    && unit.unit.when.os.is_empty()
+                                    && unit.unit.when.arch.is_empty()
+                                    && unit.unit.when.feature.is_none()
+                                    && unit.unit.when.features.is_empty()
+                                    && unit.unit.when.not_feature.is_none()
+                                    && let Some(lit) = t.static_literal()
+                                    && !seen_targets.insert(lit.to_owned())
+                                {
+                                    push_err("E_OWNER_CONFLICT");
+                                }
+                            }
+                            if let Some(src) = r.source.as_ref().or(r.template.as_ref())
+                                && !src.contains("${")
+                            {
+                                let raw = unit_dir.join(src);
+                                match raw.canonicalize() {
+                                    Ok(real) if !real.starts_with(&repo) => {
+                                        push_err("E_SOURCE_ESCAPE")
+                                    }
+                                    Ok(real) if r.kind == Kind::File && !real.is_file() => {
+                                        push_err("E_SOURCE_TYPE")
+                                    }
+                                    Ok(_) => {}
+                                    Err(_) => push_err("E_SOURCE_TYPE"),
+                                }
                             }
                         }
-                    };
-                    if let Some(code) = code {
-                        issues.push(json!({"code":code,"file":path,"resource":i}));
+                    }
+                }
+                for s in &unit.stores {
+                    if let Err(Diagnostic(code, _, _, _)) = s.validate_static(&root, &path) {
+                        issues.push(json!({"code":code,"file":path}));
+                    }
+                }
+                for e in &unit.effects {
+                    if let Err(Diagnostic(code, _, _, _)) = e.validate_static(&root, &path) {
+                        issues.push(json!({"code":code,"file":path}));
                     }
                 }
             }
@@ -843,6 +1070,9 @@ pub(super) fn run(cli: &Cli, cmd: &Command) -> R<(Value, u8)> {
     run_inner(cli, cmd, false)
 }
 fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
+    if !already_locked {
+        diagnostics::clear_reads();
+    }
     let mut env = Env::load(cli)?;
     let write = matches!(
         cmd,
@@ -850,6 +1080,9 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             | Command::Pull { .. }
             | Command::Sync { .. }
             | Command::Feature { .. }
+            | Command::Profile {
+                operation: super::ProfileOp::Set { .. } | super::ProfileOp::Clear
+            }
             | Command::AbandonOrphan { .. }
             | Command::Confirm { .. }
             | Command::Trust { .. }
@@ -879,28 +1112,12 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
     if !valid_id(&root.repo_id) {
         return Err(err("E_REPO_ID", &path));
     }
-    env.vars = root.vars.clone();
-    if let Some(p) = &cli.profile {
-        let profile = root
-            .profiles
-            .get(p)
-            .ok_or_else(|| err("E_PROFILE_UNKNOWN", &path))?;
-        env.active_features.extend(profile.features.iter().cloned());
-        env.vars.extend(profile.vars.clone());
-    }
-    if env
-        .active_features
-        .iter()
-        .any(|f| !root.features.optional.contains(f) && !root.features.required.contains(f))
-    {
-        return Err(err("E_FEATURE_UNKNOWN", &path));
-    }
-    root.transient_features = env.active_features.clone();
     let mut others = ledgers(&env)?;
     let mut ledger = others.remove(&root.repo_id).unwrap_or_else(|| Ledger {
         schema_version: 1,
         live: Default::default(),
         enabled_features: BTreeSet::new(),
+        active_profile: None,
         writer_worktree: env.repo.clone(),
         files: BTreeMap::new(),
         shared: BTreeMap::new(),
@@ -917,6 +1134,48 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
     if mismatch && write {
         return Err(err("E_WORKTREE_MISMATCH", &env.repo));
     }
+    if let Command::Profile { operation } = cmd {
+        use super::ProfileOp;
+        match operation {
+            ProfileOp::Set { name } => {
+                if !root.profiles.contains_key(name) {
+                    return Err(err("E_PROFILE_UNKNOWN", &path));
+                }
+                ledger.active_profile = Some(name.clone());
+                save(&env, &root.repo_id, &ledger)?;
+            }
+            ProfileOp::Clear => {
+                ledger.active_profile = None;
+                save(&env, &root.repo_id, &ledger)?;
+            }
+            ProfileOp::Show => {}
+        }
+        return Ok((
+            json!({
+                "active_profile": ledger.active_profile,
+                "available": root.profiles.keys().collect::<Vec<_>>()
+            }),
+            0,
+        ));
+    }
+    env.vars = root.vars.clone();
+    let effective_profile = cli.profile.as_deref().or(ledger.active_profile.as_deref());
+    if let Some(p) = effective_profile {
+        let profile = root
+            .profiles
+            .get(p)
+            .ok_or_else(|| err("E_PROFILE_UNKNOWN", &path))?;
+        env.active_features.extend(profile.features.iter().cloned());
+        env.vars.extend(profile.vars.clone());
+    }
+    if env
+        .active_features
+        .iter()
+        .any(|f| !root.features.optional.contains(f) && !root.features.required.contains(f))
+    {
+        return Err(err("E_FEATURE_UNKNOWN", &path));
+    }
+    root.transient_features = env.active_features.clone();
     let selection: &[String] = match cmd {
         Command::Trust { repo_path } => {
             live::trust(&env, &root, *repo_path)?;
@@ -941,13 +1200,13 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
                         .update(&env.repo, &root.plugins)
                         .map_err(|_| err("E_PLUGIN_UPDATE", &env.repo))?
                 ),
-                super::PluginOp::Clean => {
+                super::PluginOp::Clean { prune_missing } => {
                     let repos = others
                         .values()
                         .map(|l| l.writer_worktree.clone())
                         .chain(std::iter::once(env.repo.clone()))
                         .collect::<Vec<_>>();
-                    json!({"removed":cache.clean(&repos).map_err(|_|err("E_PLUGIN_CLEAN",&env.repo))?})
+                    json!({"removed":cache.clean_with_options(&repos, *prune_missing).map_err(|_|err("E_PLUGIN_CLEAN",&env.repo))?})
                 }
             };
             return Ok((v, 0));
@@ -1011,7 +1270,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             ));
         }
         Command::Sync { units }
-        | Command::Plan { units }
+        | Command::Plan { units, .. }
         | Command::Status { units }
         | Command::Apply { units, .. }
         | Command::Pull { units, .. }
@@ -1019,6 +1278,9 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         Command::Schema { .. }
         | Command::Skill
         | Command::Validate
+        | Command::Init { .. }
+        | Command::Completions { .. }
+        | Command::Profile { .. }
         | Command::Watch { .. }
         | Command::Describe {
             features: false, ..
@@ -1046,13 +1308,15 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         return control::baselines(cmd, &env, &root, &mut ledger, &rows, &groups);
     }
     if matches!(cmd, Command::Pull { .. } | Command::PullDiff { .. }) {
-        let (write, only, expect) = match cmd {
+        let (write, only, expect, include_diffs) = match cmd {
             Command::Pull {
                 only_drift,
                 expect_plan,
                 ..
-            } => (true, *only_drift, expect_plan.as_deref()),
-            Command::PullDiff { only_drift, .. } => (false, *only_drift, None),
+            } => (true, *only_drift, expect_plan.as_deref(), false),
+            Command::PullDiff {
+                only_drift, diff, ..
+            } => (false, *only_drift, None, *diff),
             _ => unreachable!(),
         };
         let (mut report, code) = reverse::run(
@@ -1066,6 +1330,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             write,
             only,
             expect,
+            include_diffs,
         )?;
         if matches!(cli.command, Command::Watch { .. }) {
             report["watch_targets"] = json!(live::watch_targets(&env, &root, &ledger, selection)?);
@@ -1128,6 +1393,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             false,
             false,
             None,
+            false,
         )?;
         if status != 0 {
             return Ok((up, status));
@@ -1152,6 +1418,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             true,
             false,
             Some(expected),
+            false,
         )?;
         if status != 0 {
             return Ok((pulled, status));
@@ -1169,13 +1436,22 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
                 json!({"pull":pulled,"apply":applied}),
                 if code == 0 { 0 } else { 1 },
             )),
-            Err(Diagnostic(code, file, _)) => {
-                Ok((json!({"pull":pulled,"code":code,"file":file}), 1))
+            Err(Diagnostic(code, file, _, io_kind)) => {
+                let mut out = json!({"pull":pulled,"code":code,"file":file});
+                if let Some(k) = io_kind {
+                    out["io_kind"] = json!(k);
+                }
+                Ok((out, 1))
             }
         };
     }
     let plan = digest(key.to_string().as_bytes());
-    let report = json!({"plan_digest":plan,"files":rows,"shared":groups,"live":live,"worktree_mismatch":mismatch});
+    let mut report = json!({"plan_digest":plan,"files":rows,"shared":groups,"live":live,"worktree_mismatch":mismatch});
+    if matches!(cmd, Command::Plan { diff: true, .. }) {
+        let mut diffs: Vec<Value> = rows.iter().filter_map(Row::diff_entry).collect();
+        diffs.extend(groups.diffs()?);
+        report["diffs"] = json!(diffs);
+    }
     if live.blocked() || groups.blocked() || rows.iter().any(|r| r.action.starts_with("E_")) {
         return Ok((report, 3));
     }
@@ -1237,6 +1513,14 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
     }
     let mut failed_unit = None;
     let outcome = (|| -> R<()> {
+        // Tear down removed services and store keys before deleting file definitions they anchor on.
+        live.commit_removals(
+            &["activate", "stores"],
+            &env,
+            &root,
+            &mut ledger,
+            &mut completed,
+        )?;
         for r in rows.iter().filter(|r| r.action != "ok") {
             failed_unit = Some(r.target.clone());
             let mut apply = || -> R<()> {
@@ -1261,18 +1545,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
                     return Err(err("E_TARGET_CHANGED", p));
                 }
                 if r.action == "prune" {
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::fs::MetadataExt;
-                        let attr = disk(fs::symlink_metadata(p), p)?.file_attributes();
-                        if r.kind == Kind::Link && attr & 0x410 == 0x410 {
-                            disk(fs::remove_dir(p), p)?
-                        } else {
-                            disk(fs::remove_file(p), p)?
-                        }
-                    }
-                    #[cfg(not(windows))]
-                    disk(fs::remove_file(p), p)?;
+                    disk(situ_pal::remove_entry(p, r.kind == Kind::Link), p)?;
                     if metadata(p)?.is_some() {
                         return Err(err("E_VERIFY", p));
                     }
@@ -1303,7 +1576,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
                                     .as_ref()
                                     .ok_or_else(|| err("E_TARGET_CHANGED", p))?,
                                 &r.payload,
-                                control::permissions(r.mode, None),
+                                control::publish_mode(r.mode, None, r.private),
                             ),
                             p,
                         )?,
@@ -1315,22 +1588,18 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
                             if r.backup && exists {
                                 backups.push(control::backup(&env, r, &mut backup_run)?);
                             }
-                            let permissions = if r.mode == Some(0o600) {
-                                None
-                            } else {
-                                control::permissions(r.mode, m)
-                            };
+                            let publish_mode = control::publish_mode(r.mode, m, r.private);
                             if exists {
                                 let before = disk(fs::read(p), p)?;
                                 if Some(digest(&before)) != r.local {
                                     return Err(err("E_TARGET_CHANGED", p));
                                 }
                                 disk(
-                                    situ_pal::publish_checked(p, &r.payload, permissions, &before),
+                                    situ_pal::publish_checked(p, &r.payload, publish_mode, &before),
                                     p,
                                 )?;
                             } else {
-                                disk(situ_pal::publish(p, &r.payload, false, permissions), p)?;
+                                disk(situ_pal::publish(p, &r.payload, false, publish_mode), p)?;
                             }
                         }
                     }
@@ -1361,8 +1630,16 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             super::event("verifying", json!({"completed":completed}));
         }
         failed_unit = None;
-        groups.commit(&env, &root.repo_id, &mut ledger, &mut completed)?;
-        live.commit(&env, &root, &mut ledger, &mut completed, &groups)
+        groups.commit(
+            &env,
+            &root.repo_id,
+            &mut ledger,
+            &mut completed,
+            &mut backups,
+            &mut backup_run,
+        )?;
+        live.commit_removals(&["files"], &env, &root, &mut ledger, &mut completed)?;
+        live.commit_jobs(&env, &root, &mut ledger, &mut completed, &groups)
     })();
     let live_results = live.results();
     let mut items = live_results["items"]
@@ -1409,9 +1686,12 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         }
     }
     let mut out = json!({"completed":completed,"items":items,"warnings":live_results["warnings"],"backups":backups,"plan_digest":plan});
-    if let Err(Diagnostic(code, p, _)) = outcome {
+    if let Err(Diagnostic(code, p, _, io_kind)) = outcome {
         out["code"] = json!(code);
         out["file"] = json!(p);
+        if let Some(k) = io_kind {
+            out["io_kind"] = json!(k);
+        }
         return Ok((out, 1));
     }
     Ok((out, 0))

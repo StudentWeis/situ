@@ -1243,3 +1243,184 @@ answer={type='reg_dword',value=42}
     assert!(plan.to_string().contains("E_STORE_PATH"), "{plan}");
     assert!(!repo.state.exists());
 }
+
+#[test]
+fn stuck_cleanup_intent_can_be_confirmed_and_cleared() {
+    let repo = Repo::new(
+        r#"[[effects]]
+name='svc'
+effector='fixture'
+on_remove='prune'
+[effects.params]
+path='${home}/svc'
+"#,
+    );
+    repo.lua(
+        "fixture",
+        r#"return situ.effector({
+  claims={{kind='file',param='path'}},
+  inspect=function(req) return {status=situ.fs.exists(req.params.path) and 'ok' or 'pending'} end,
+  apply=function(req) situ.fs.write_atomic(req.params.path,'running'); return {committed=true,settled=true} end,
+  cleanup=function(req) error('cleanup reply lost') end
+})"#,
+    );
+    repo.run(&["trust"], 0);
+    repo.run(&["apply"], 0);
+    // Remove effect so apply triggers cleanup, which fails after recording cleanup_intents.
+    fs::write(repo.root.join("unit/unit.toml"), "[unit]\nname='app'\n").unwrap();
+    repo.run(&["apply"], 1);
+    assert!(
+        repo.ledger()["cleanup_intents"]["app/effect/svc"].is_string(),
+        "{}",
+        repo.ledger()
+    );
+    let blocked = repo.run(&["plan"], 3);
+    let item = blocked["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["code"] == "E_CLEANUP_OUTCOME_UNKNOWN")
+        .expect("expected E_CLEANUP_OUTCOME_UNKNOWN");
+    let intent_digest = item["intent_digest"].as_str().unwrap();
+    assert!(
+        item["resolutions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "settled"),
+        "{item}"
+    );
+    repo.run(
+        &[
+            "confirm",
+            "app/effect/svc",
+            "--outcome",
+            "settled",
+            "--expect-intent",
+            intent_digest,
+        ],
+        0,
+    );
+    repo.run(&["apply"], 0);
+    let ledger = repo.ledger();
+    assert!(ledger["cleanup_intents"].as_object().unwrap().is_empty());
+    assert!(ledger["plugin_claims"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn removing_service_and_definition_file_runs_effect_cleanup_before_deleting_file() {
+    let repo = Repo::new(
+        r#"[[resources]]
+type='file'
+content='unit-definition'
+target='${home}/unit.def'
+on_remove='prune'
+[[effects]]
+name='svc'
+effector='fixture'
+on_remove='prune'
+[effects.params]
+path='${home}/svc.state'
+"#,
+    );
+    repo.lua(
+        "fixture",
+        r#"return situ.effector({
+  claims={{kind='file',param='path'}},
+  inspect=function(req)
+    local def = req.home .. '/unit.def'
+    if not situ.fs.exists(def) then return {status='deferred', after=def, evidence={missing=def}} end
+    return {status=situ.fs.exists(req.params.path) and 'ok' or 'pending'}
+  end,
+  apply=function(req)
+    assert(situ.fs.exists(req.home .. '/unit.def'), 'unit.def missing on apply')
+    situ.fs.write_atomic(req.params.path, 'active')
+    return {committed=true, settled=true}
+  end,
+  cleanup=function(req)
+    assert(situ.fs.exists(req.home .. '/unit.def'), 'unit.def deleted before cleanup!')
+    situ.fs.rm(req.params.path)
+    return {committed=true, settled=true}
+  end
+})"#,
+    );
+    repo.run(&["trust"], 0);
+    repo.run(&["apply"], 0);
+    assert!(repo.home.join("unit.def").exists());
+    assert!(repo.home.join("svc.state").exists());
+    fs::write(repo.root.join("unit/unit.toml"), "[unit]\nname='app'\n").unwrap();
+    repo.run(&["apply"], 0);
+    assert!(!repo.home.join("unit.def").exists());
+    assert!(!repo.home.join("svc.state").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn external_stdio_plugin_persists_streamed_checkpoint_and_batches_native_store() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new(
+        r#"[[effects]]
+name='step'
+effector='streamer'
+[effects.params]
+path='${home}/out'
+"#,
+    );
+    fs::write(
+        repo.root.join("situ.toml"),
+        "repo_id='live-test'\n[external_plugins.streamer]\nexecutable='streamer.sh'\n[units]\napp='unit'\n",
+    )
+    .unwrap();
+    let plugin = repo.root.join("streamer.sh");
+    fs::write(
+        &plugin,
+        r#"#!/bin/sh
+IFS= read -r line || exit 1
+case "$line" in
+ *'"method":"describe"'*) printf '%s\n' '{"claims":[{"kind":"file","param":"path"}]}' ;;
+ *'"method":"inspect"'*) printf '%s\n' '{"status":"pending"}' ;;
+ *'"method":"apply"'*)
+   printf '%s\n' '{"checkpoint":{"step":"halfway"}}'
+   exit 1
+   ;;
+ *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o700)).unwrap();
+    repo.external(&["trust"], 0);
+    repo.external(&["apply"], 1);
+    let state = &repo.ledger()["runtime"]["app/effect/step"];
+    assert_eq!(state["state"], "in_progress");
+    assert_eq!(state["dispatches"][0]["receipt"]["step"], "halfway");
+
+    // Multi-key built-in store batch apply & pull-diff without false redaction.
+    let multi = Repo::new(
+        r#"[[stores]]
+name='prefs'
+store='macos-defaults'
+direction='two_way'
+[stores.params]
+domain='test.batch'
+[stores.values]
+a={type='string',value='one'}
+b={type='int',value=2}
+"#,
+    );
+    multi.run(&["apply"], 0);
+    assert_eq!(multi.ledger()["stores"].as_object().unwrap().len(), 2);
+    // Non-sensitive store atom should not be falsely redacted in pull-diff.
+    for entry in fs::read_dir(&multi.home).unwrap() {
+        let p = entry.unwrap().path();
+        let mut obs: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        if obs["value"]["value"] == "one" {
+            obs["value"]["value"] = "two".into();
+            fs::write(&p, serde_json::to_vec(&obs).unwrap()).unwrap();
+        }
+    }
+    let preview = multi.run(&["pull-diff", "--only-drift"], 0);
+    assert_ne!(preview["atoms"][0]["local"], "[redacted]", "{preview}");
+    let with_diff = multi.run(&["pull-diff", "--only-drift", "--diff"], 0);
+    assert_eq!(with_diff["diffs"][0]["local_value"]["value"], "two");
+}

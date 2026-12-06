@@ -17,7 +17,12 @@ pub struct Adoption {
     lines: Vec<String>,
 }
 impl Adoption {
-    pub fn new(legacy: Vec<Legacy>, lines: Vec<String>, marker: Option<&str>) -> Result<Self> {
+    pub fn new(
+        legacy: Vec<Legacy>,
+        lines: Vec<String>,
+        marker: Option<&str>,
+        prefix: Option<&str>,
+    ) -> Result<Self> {
         let valid = |s: &str| !s.trim().is_empty() && !s.contains(['\r', '\n', '\0']);
         ensure!(
             marker.is_some() || (legacy.is_empty() && lines.is_empty()),
@@ -32,10 +37,11 @@ impl Adoption {
                 "invalid legacy marker"
             );
         }
+        let comment = prefix.unwrap_or("#");
         ensure!(
             lines
                 .iter()
-                .all(|s| valid(s) && !s.contains(" >>> ") && !s.contains(" <<< ")),
+                .all(|s| valid(s) && !contains_block_marker(s, comment)),
             "invalid adoption line"
         );
         Ok(Self { legacy, lines })

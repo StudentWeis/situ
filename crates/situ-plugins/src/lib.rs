@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as V, json};
 use std::{
+    path::PathBuf,
     process::{Command, Output},
     time::Duration,
 };
@@ -37,12 +38,32 @@ fn receipt(settled: bool) -> V {
 fn run(c: Command, ms: u64) -> Result<Output> {
     Ok(situ_pal::process::run(c, Duration::from_millis(ms))?)
 }
+#[cfg(unix)]
+fn run_input(c: Command, ms: u64, input: &[u8]) -> Result<Output> {
+    Ok(situ_pal::process::run_input(
+        c,
+        Duration::from_millis(ms),
+        input,
+    )?)
+}
 fn describe(plugin: &str, r: &V) -> Result<V> {
     let text = json!({"type":"string","minLength":1});
     let argv = json!({"type":"array","minItems":1,"items":text});
     let (props, required, mut claims) = match plugin {
         "exec" => (
-            json!({"check":argv,"apply":argv,"precheck":argv,"timeout_ms":{"type":"integer","minimum":1,"maximum":300000},"synchronous":{"type":"boolean"},"batch":{"type":"boolean"},"claims":{"type":"array","items":{"type":"object"}}}),
+            json!({
+                "check": argv,
+                "apply": argv,
+                "precheck": argv,
+                "cleanup": argv,
+                "cwd": text,
+                "env": {"type": "object", "additionalProperties": {"type": "string"}},
+                "pending_exit_codes": {"type": "array", "minItems": 1, "items": {"type": "integer"}},
+                "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000},
+                "synchronous": {"type": "boolean"},
+                "batch": {"type": "boolean"},
+                "claims": {"type": "array", "items": {"type": "object"}}
+            }),
             vec!["apply", "claims"],
             r["params"]["claims"]
                 .as_array()
@@ -64,7 +85,12 @@ fn describe(plugin: &str, r: &V) -> Result<V> {
             vec!["path", "name", "program_arguments"],
             json!([{"kind":"service","param":"name"}]),
         ),
-        "systemd-user" | "win-task" => (
+        "systemd-user" => (
+            json!({"path":text,"name":text,"enabled":{"type":"boolean"}}),
+            vec!["path", "name"],
+            json!([{"kind":"service","param":"name"}]),
+        ),
+        "win-task" => (
             json!({"path":text,"name":text}),
             vec!["path", "name"],
             json!([{"kind":"service","param":"name"}]),
@@ -81,9 +107,31 @@ fn describe(plugin: &str, r: &V) -> Result<V> {
             .unwrap()
             .push(json!({"kind":"file","target":store::copy_target(plugin,r,k)?}));
     }
-    Ok(
-        json!({"kind":if store{"store"}else{"effector"},"params_schema":{"type":"object","properties":props,"required":required,"additionalProperties":false},"claims":claims,"dynamic_paths":true,"capabilities":if store{json!({"read":true,"apply":true,"unset":true,"pull":true,"stage":"stores","concurrency":"best_effort"})}else{V::Null},"unknown_recovery":"block"}),
-    )
+    Ok(json!({
+        "kind": if store { "store" } else { "effector" },
+        "params_schema": {
+            "type": "object",
+            "properties": props,
+            "required": required,
+            "additionalProperties": false
+        },
+        "claims": claims,
+        "dynamic_paths": true,
+        "capabilities": if store {
+            json!({
+                "read": true,
+                "apply": true,
+                "unset": true,
+                "pull": true,
+                "batch": true,
+                "stage": "stores",
+                "concurrency": "best_effort"
+            })
+        } else {
+            V::Null
+        },
+        "unknown_recovery": "block"
+    }))
 }
 
 pub fn call(plugin: &str, method: &str, request: &V) -> Result<V> {
@@ -116,6 +164,7 @@ fn exec(method: &str, r: &V) -> Result<V> {
         ("inspect", "on_input_change") => "precheck",
         ("inspect", "probe") => "check",
         ("apply", _) => "apply",
+        ("cleanup", _) if p.get("cleanup").is_some() => "cleanup",
         _ => bail!("E_PLUGIN_METHOD"),
     };
     let argv = p[arg]
@@ -154,19 +203,61 @@ fn exec(method: &str, r: &V) -> Result<V> {
         c.args(&argv[1..]);
         c
     };
-    if let Some(dir) = r["unit_dir"].as_str() {
+    let base_dir = r["unit_dir"].as_str().map(PathBuf::from);
+    let cwd = if let Some(custom) = p.get("cwd").and_then(V::as_str) {
+        ensure!(!custom.is_empty() && !custom.contains('\0'), "E_EXEC_ARGV");
+        let path = PathBuf::from(custom);
+        Some(if path.is_absolute() {
+            path
+        } else if let Some(dir) = &base_dir {
+            dir.join(path)
+        } else {
+            path
+        })
+    } else {
+        base_dir
+    };
+    if let Some(dir) = cwd {
         #[cfg(windows)]
-        let dir = dir
-            .strip_prefix(r"\\?\")
-            .filter(|s| s.as_bytes().get(1) == Some(&b':'))
-            .unwrap_or(dir);
+        let dir = {
+            let s = dir.to_string_lossy();
+            let stripped = s
+                .strip_prefix(r"\\?\")
+                .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+                .unwrap_or(&s);
+            PathBuf::from(stripped)
+        };
         c.current_dir(dir);
+    }
+    if let Some(env_map) = p.get("env") {
+        let obj = env_map.as_object().context("E_EXEC_ARGV")?;
+        for (k, v) in obj {
+            ensure!(!k.is_empty() && !k.contains(['=', '\0']), "E_EXEC_ARGV");
+            let val = v
+                .as_str()
+                .filter(|s| !s.contains('\0'))
+                .context("E_EXEC_ARGV")?;
+            c.env(k, val);
+        }
     }
     let output = run(c, ms)?;
     if method == "inspect" {
+        let pending_codes: Vec<i32> = if let Some(arr) = p.get("pending_exit_codes") {
+            arr.as_array()
+                .context("E_EXEC_ARGV")?
+                .iter()
+                .map(|v| {
+                    v.as_i64()
+                        .and_then(|n| i32::try_from(n).ok())
+                        .context("E_EXEC_ARGV")
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            vec![2]
+        };
         return Ok(status(match output.status.code() {
             Some(0) => "ok",
-            Some(2) if arg == "check" => "pending",
+            Some(code) if arg == "check" && pending_codes.contains(&code) => "pending",
             _ => "blocked",
         }));
     }

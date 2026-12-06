@@ -263,3 +263,96 @@ fn writer_mismatch_streams_a_nonfatal_warning_without_suggesting_a_write() {
     assert!(report["resolutions"].is_null());
     assert_eq!(fs::read(f.home.join("file")).unwrap(), b"initial");
 }
+
+#[test]
+fn init_completions_human_output_static_validation_and_skill_events() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("fresh");
+    let home = dir.path().join("home");
+    let state = dir.path().join("state");
+    fs::create_dir(&home).unwrap();
+
+    // situ init scaffolds a valid repo.
+    let init = Command::new(env!("CARGO_BIN_EXE_situ"))
+        .args(["--repo", repo.to_str().unwrap(), "--json", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+    let init_doc = doc(init);
+    assert_eq!(init_doc["initialized"], true);
+
+    // situ validate passes on scaffolded repo and catches static feature/os mistakes.
+    let ok = Command::new(env!("CARGO_BIN_EXE_situ"))
+        .args(["--repo", repo.to_str().unwrap(), "--json", "validate"])
+        .output()
+        .unwrap();
+    assert_eq!(ok.status.code(), Some(0));
+
+    // Human mode renders readable summary and unified diff.
+    let human_plan = Command::new(env!("CARGO_BIN_EXE_situ"))
+        .args([
+            "--repo",
+            repo.to_str().unwrap(),
+            "--home",
+            home.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--human",
+            "plan",
+            "--diff",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(human_plan.status.code(), Some(0));
+    let text = String::from_utf8(human_plan.stdout).unwrap();
+    assert!(text.contains("situ: success"), "{text}");
+    assert!(text.contains("+Hello from situ"), "{text}");
+    assert!(text.contains("plan_digest:"), "{text}");
+
+    // Static validate catches unknown when.feature without touching state.
+    fs::write(
+        repo.join("example/unit.toml"),
+        "[unit]\nname='example'\n[[resources]]\ntype='file'\nsource='greeting.txt'\ntarget='${home}/g'\nwhen={feature='missing'}\n",
+    )
+    .unwrap();
+    let bad = Command::new(env!("CARGO_BIN_EXE_situ"))
+        .args(["--repo", repo.to_str().unwrap(), "--json", "validate"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(3));
+    assert_eq!(doc(bad)["items"][0]["code"], "E_FEATURE_UNKNOWN");
+
+    // --json-events on skill emits pure valid NDJSON (no mixed plain text).
+    let skill = Command::new(env!("CARGO_BIN_EXE_situ"))
+        .args(["--json-events", "skill"])
+        .output()
+        .unwrap();
+    assert_eq!(skill.status.code(), Some(0));
+    for line in String::from_utf8(skill.stdout).unwrap().lines() {
+        serde_json::from_str::<Value>(line).unwrap();
+    }
+
+    // --json-events on schema --lua-meta does not prepend stray preflight JSON.
+    let meta = Command::new(env!("CARGO_BIN_EXE_situ"))
+        .args(["--json-events", "schema", "--lua-meta"])
+        .output()
+        .unwrap();
+    assert_eq!(meta.status.code(), Some(0));
+    assert!(
+        String::from_utf8(meta.stdout)
+            .unwrap()
+            .starts_with("---@meta")
+    );
+
+    // completions outputs shell script.
+    let comp = Command::new(env!("CARGO_BIN_EXE_situ"))
+        .args(["completions", "zsh"])
+        .output()
+        .unwrap();
+    assert_eq!(comp.status.code(), Some(0));
+    assert!(
+        String::from_utf8(comp.stdout)
+            .unwrap()
+            .contains("#compdef situ")
+    );
+}

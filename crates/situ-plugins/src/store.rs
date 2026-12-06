@@ -49,6 +49,10 @@ fn plist_value(v: &V) -> bool {
         Some("float") => v["value"].is_f64(),
         Some("bool") => v["value"].is_boolean(),
         Some("string") => v["value"].is_string(),
+        Some("data") => v["value"]
+            .as_array()
+            .is_some_and(|a| a.iter().all(|b| b.as_u64().is_some_and(|n| n <= 255))),
+        Some("date") => v["value"].as_str().is_some_and(|s| !s.is_empty()),
         Some("array") => v["value"]
             .as_array()
             .is_some_and(|a| a.iter().all(plist_value)),
@@ -88,15 +92,42 @@ fn valid(plugin: &str, v: &V) -> bool {
         _ => false,
     }
 }
-fn native(plugin: &str, loc: &str, key: &str, write: Option<&V>) -> Result<V> {
+
+fn key_field<'a>(plugin: &str, item: &'a V) -> Result<&'a str> {
+    let k = item["key"]
+        .as_str()
+        .filter(|s| !s.contains('\0') && (plugin == "win-reg" || !s.is_empty()))
+        .context("E_STORE_KEY")?;
+    Ok(k)
+}
+
+fn native_read_batch(plugin: &str, loc: &str, keys: &[&str]) -> Result<Vec<V>> {
     match plugin {
         #[cfg(target_os = "macos")]
-        "macos-defaults" => defaults::access(loc, key, write),
+        "macos-defaults" => defaults::read_batch(loc, keys),
         #[cfg(target_os = "linux")]
-        "dconf" => dconf::access(loc, key, write),
+        "dconf" => dconf::read_batch(loc, keys),
         #[cfg(windows)]
-        "win-reg" => registry::access(loc, key, write),
-        _ => bail!("E_PLUGIN_PLATFORM"),
+        "win-reg" => registry::read_batch(loc, keys),
+        _ => {
+            let _ = (loc, keys);
+            bail!("E_PLUGIN_PLATFORM")
+        }
+    }
+}
+
+fn native_apply_batch(plugin: &str, loc: &str, items: &[V]) -> Result<Vec<V>> {
+    match plugin {
+        #[cfg(target_os = "macos")]
+        "macos-defaults" => defaults::apply_batch(loc, items),
+        #[cfg(target_os = "linux")]
+        "dconf" => dconf::apply_batch(loc, items),
+        #[cfg(windows)]
+        "win-reg" => registry::apply_batch(loc, items),
+        _ => {
+            let _ = (loc, items);
+            bail!("E_PLUGIN_PLATFORM")
+        }
     }
 }
 
@@ -143,12 +174,10 @@ fn copy_path(
     let p = root.join(copy_name(plugin, loc, key));
     match fs::symlink_metadata(&p) {
         Ok(m) => {
-            ensure!(m.is_file() && !m.is_symlink(), "E_ISOLATED_WRITE_ESCAPE");
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                ensure!(m.file_attributes() & 0x400 == 0, "E_ISOLATED_WRITE_ESCAPE");
-            }
+            ensure!(
+                m.is_file() && !situ_pal::is_link_metadata(&m),
+                "E_ISOLATED_WRITE_ESCAPE"
+            );
             ensure!(situ_pal::file_identity(&p)?.1 == 1, "E_TARGET_HARDLINK");
             ensure!(situ_pal::is_private(&p)?, "E_STORE_COPY_PERMISSIONS");
         }
@@ -176,12 +205,17 @@ pub(super) fn call(plugin: &str, m: &str, r: &V) -> Result<V> {
     let iso = isolated(r)?;
     if m == "watch_targets" {
         if iso {
-            let k = field(r, "key")?;
+            let k = key_field(plugin, r)?;
             return Ok(json!([{"kind":"file","path":copy_target(plugin,r,k)?}]));
         }
         if plugin == "macos-defaults" {
+            let filename = if loc == "NSGlobalDomain" || loc == ".GlobalPreferences" {
+                ".GlobalPreferences.plist".to_owned()
+            } else {
+                format!("{loc}.plist")
+            };
             return Ok(
-                json!([{"kind":"file","path":Path::new(field(r,"home")?).join("Library/Preferences").join(format!("{loc}.plist"))}]),
+                json!([{"kind":"file","path":Path::new(field(r,"home")?).join("Library/Preferences").join(filename)}]),
             );
         }
         return Ok(json!([{"kind":plugin,"path":loc}]));
@@ -191,7 +225,7 @@ pub(super) fn call(plugin: &str, m: &str, r: &V) -> Result<V> {
     let mut seen = HashSet::new();
     let mut ops = HashSet::new();
     for i in items {
-        let k = field(i, "key")?;
+        let k = key_field(plugin, i)?;
         ensure!(
             k.len() <= 16383
                 && (plugin != "dconf" || identifier(k))
@@ -212,33 +246,54 @@ pub(super) fn call(plugin: &str, m: &str, r: &V) -> Result<V> {
             );
         }
     }
+    if !iso {
+        if items.is_empty() {
+            return Ok(json!({"items":[],"warnings":[]}));
+        }
+        if m == "read_batch" {
+            let keys: Vec<&str> = items
+                .iter()
+                .map(|i| key_field(plugin, i))
+                .collect::<Result<_>>()?;
+            let values = native_read_batch(plugin, loc, &keys)?;
+            ensure!(values.len() == items.len(), "E_PLUGIN_PROTOCOL");
+            let mut replies = Vec::with_capacity(items.len());
+            for (item, val) in items.iter().zip(values) {
+                ensure!(valid(plugin, &val), "E_STORE_TYPE");
+                let k = key_field(plugin, item)?;
+                replies.push(json!({
+                    "key": k,
+                    "value": val,
+                    "activation": "active",
+                    "op_id": item["op_id"],
+                    "outcome": "unknown"
+                }));
+            }
+            return Ok(json!({"items":replies,"warnings":[]}));
+        }
+        let replies = native_apply_batch(plugin, loc, items)?;
+        return Ok(json!({"items":replies,"warnings":[]}));
+    }
+
     let mut replies = Vec::new();
     let mut stop = false;
     for item in items {
-        let k = field(item, "key")?;
+        let k = key_field(plugin, item)?;
         let id = &item["op_id"];
         if stop {
             replies.push(json!({"key":k,"op_id":id,"outcome":"not_committed"}));
             continue;
         }
-        let copy = if iso {
-            copy_path(
-                Path::new(field(r, "home")?),
-                plugin,
-                loc,
-                k,
-                m == "apply_batch",
-            )?
-        } else {
-            None
-        };
-        let before = if iso {
-            match &copy {
-                Some(p) => copy_read(p),
-                None => Ok(json!({"value": null})),
-            }
-        } else {
-            native(plugin, loc, k, None).map(|v| json!({"value":v}))
+        let copy = copy_path(
+            Path::new(field(r, "home")?),
+            plugin,
+            loc,
+            k,
+            m == "apply_batch",
+        )?;
+        let before = match &copy {
+            Some(p) => copy_read(p),
+            None => Ok(json!({"value": null})),
         };
         let before = match before {
             Ok(v) => v,
@@ -265,14 +320,11 @@ pub(super) fn call(plugin: &str, m: &str, r: &V) -> Result<V> {
         let outcome = if before["value"] != item["expected"] {
             "not_committed"
         } else {
-            let result = if let Some(p) = copy {
+            let result: Result<()> = if let Some(p) = copy {
                 let b = serde_json::to_vec(&json!({"value":v,"op_id":id}))?;
-                situ_pal::publish(&p, &b, p.try_exists()?, None).map_err(Into::into)
+                situ_pal::publish_private(&p, &b, p.try_exists()?).map_err(Into::into)
             } else {
-                native(plugin, loc, k, Some(v)).and_then(|_| {
-                    ensure!(native(plugin, loc, k, None)? == *v, "E_STORE_VERIFY");
-                    Ok(())
-                })
+                unreachable!()
             };
             if result.is_ok() {
                 "committed"

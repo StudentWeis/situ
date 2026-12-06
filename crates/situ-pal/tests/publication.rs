@@ -53,12 +53,27 @@ fn publication_operates_on_link_entries_not_destinations() {
         dir.path().canonicalize().unwrap().join("entry")
     );
     assert_eq!(fs::read_link(&p).unwrap(), Path::new("missing"));
-    assert!(publish_materialized(&p, Path::new("source"), b"wrong", None).is_err());
+    assert!(publish_materialized(&p, Path::new("source"), b"wrong", PublishMode::Private).is_err());
     assert_eq!(fs::read_link(&p).unwrap(), Path::new("missing"));
-    publish_materialized(&p, Path::new("missing"), b"ready", None).unwrap();
+    publish_materialized(&p, Path::new("missing"), b"ready", PublishMode::Private).unwrap();
     assert!(fs::symlink_metadata(&p).unwrap().is_file());
     assert_eq!(fs::read(&p).unwrap(), b"ready");
-    assert!(publish_checked(&p, b"wrong", None, b"stale").is_err());
+    assert!(publish_checked(&p, b"wrong", PublishMode::Private, b"stale").is_err());
     assert_eq!(fs::read(&p).unwrap(), b"ready");
     assert_eq!(fs::read(source).unwrap(), b"data");
+}
+
+#[cfg(unix)]
+#[test]
+fn default_publish_respects_umask_instead_of_forcing_private_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let regular = dir.path().join("regular");
+    let baseline = dir.path().join("baseline");
+    fs::write(&baseline, b"ok").unwrap();
+    publish(&regular, b"hello", false, PublishMode::Default).unwrap();
+    assert_eq!(
+        fs::metadata(&regular).unwrap().permissions().mode() & 0o777,
+        fs::metadata(&baseline).unwrap().permissions().mode() & 0o777
+    );
 }

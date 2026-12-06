@@ -43,6 +43,12 @@ pub(super) struct Fragment {
     null_paths: Vec<Vec<String>>,
     #[serde(default)]
     replace_paths: Vec<Vec<String>>,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    sensitive: bool,
+    #[serde(default)]
+    backup: bool,
 }
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -112,6 +118,12 @@ struct Op {
     action: &'static str,
     #[serde(skip)]
     value: Option<Value>,
+    #[serde(skip)]
+    private: bool,
+    #[serde(skip)]
+    sensitive: bool,
+    #[serde(skip)]
+    backup: bool,
 }
 #[derive(Serialize)]
 pub(super) struct Group {
@@ -179,6 +191,12 @@ fn flatten(
     out.push((Selector::Field(path), Some(v)))
 }
 impl Fragment {
+    pub(super) fn target_spec(&self) -> &paths::Target {
+        &self.target
+    }
+    pub(super) fn condition(&self) -> &Condition {
+        &self.when
+    }
     pub(super) fn static_error(&self) -> Option<&'static str> {
         if self
             .lock_strategy
@@ -217,6 +235,8 @@ impl Fragment {
             }
             FragmentKind::Patch
                 if self.format.is_none_or(|f| f == Format::Text)
+                    || (self.format == Some(Format::Ini)
+                        && (!self.lists.is_empty() || !self.null_paths.is_empty()))
                     || self.content.is_some()
                     || self.source.is_some()
                     || self.comment_prefix.is_some()
@@ -239,9 +259,7 @@ impl Fragment {
         groups: &mut Groups,
     ) -> R<()> {
         let (unit, index) = location;
-        let reversible = self.when.feature.is_none()
-            && self.when.os.is_empty()
-            && self.source.is_none()
+        let reversible = self.source.is_none()
             && !self.content.as_ref().is_some_and(|s| s.contains("${"))
             && !self
                 .set
@@ -278,6 +296,7 @@ impl Fragment {
             self.legacy_markers,
             self.adopt_lines,
             self.marker.as_deref(),
+            self.comment_prefix.as_deref(),
         )
         .map_err(|_| err("E_BLOCK_ADOPTION", dir))?;
         let format = match self.kind {
@@ -318,11 +337,7 @@ impl Fragment {
                     .unwrap_or(&text)
                     .replace("\r\n", "\n");
                 let body = normalized.strip_suffix('\n').unwrap_or(&normalized);
-                if body.contains('\0')
-                    || body
-                        .lines()
-                        .any(|l| l.contains(" >>> ") || l.contains(" <<< "))
-                {
+                if body.contains('\0') || document::contains_block_marker(body, &prefix) {
                     return Err(err("E_BLOCK_BODY", dir));
                 }
                 defs.push((
@@ -359,6 +374,9 @@ impl Fragment {
                         return Err(err("E_FIELD_PATH", dir));
                     }
                 }
+                if fmt == Format::Ini && !self.lists.is_empty() {
+                    return Err(err("E_PATCH", dir));
+                }
                 for (i, list) in self.lists.into_iter().enumerate() {
                     list.compile(i, env, dir, &mut defs, &mut origins)?;
                 }
@@ -366,7 +384,7 @@ impl Fragment {
                     defs.push((Selector::Field(key), None))
                 }
                 for key in self.null_paths {
-                    if fmt == Format::Toml {
+                    if matches!(fmt, Format::Toml | Format::Ini) {
                         return Err(err("E_PATCH_VALUE", dir));
                     }
                     defs.push((Selector::Field(key), Some(Value::Null)))
@@ -445,6 +463,9 @@ impl Fragment {
                     on_remove,
                     action: "inspect",
                     value,
+                    private: self.private,
+                    sensitive: self.sensitive,
+                    backup: self.backup && !self.sensitive && !self.private,
                 },
             );
         }
@@ -506,6 +527,9 @@ impl Groups {
                         "release"
                     },
                     value: None,
+                    private: false,
+                    sensitive: false,
+                    backup: false,
                 });
             }
         }
@@ -642,6 +666,13 @@ impl Groups {
                 if op.migration.is_some()
                     && (matches!(op.action, "ok" | "record")
                         || (op.action == "E_UNBASELINED" && op.adoption.pins(&old)))
+                {
+                    op.action = "publish";
+                }
+                if op.private
+                    && exists_on_disk
+                    && !disk(situ_pal::is_private(p), p)?
+                    && matches!(op.action, "ok" | "record")
                 {
                     op.action = "publish";
                 }
@@ -806,12 +837,53 @@ impl Groups {
             }
         }
     }
+    pub(super) fn diffs(&self) -> R<Vec<Value>> {
+        let mut out = Vec::new();
+        for (p, g) in &self.0 {
+            if !g.changes_target() {
+                continue;
+            }
+            if g.atoms.values().any(|a| a.private || a.sensitive) {
+                out.push(json!({"target": p, "redacted": true}));
+                continue;
+            }
+            let before = if physical(p)?.is_some() {
+                read_doc(p)?
+            } else {
+                String::new()
+            };
+            let mut after = before.clone();
+            let mut ordered = g
+                .atoms
+                .values()
+                .filter(|a| matches!(a.action, "publish" | "prune"))
+                .collect::<Vec<_>>();
+            ordered.sort_by_key(|op| op.order);
+            for op in ordered {
+                if let Ok((_, next, _)) = op.edit(g.format, &after, Some(&op.value)) {
+                    after = next;
+                }
+            }
+            if let Some(unified) = situ_core::diff::unified(
+                &format!("local:{}", p.display()),
+                &format!("planned:{}", p.display()),
+                &before,
+                &after,
+                3,
+            ) {
+                out.push(json!({"target": p, "unified": unified}));
+            }
+        }
+        Ok(out)
+    }
     pub(super) fn commit(
         &self,
         env: &Env,
         id: &str,
         l: &mut Ledger,
         done: &mut Vec<PathBuf>,
+        backups: &mut Vec<PathBuf>,
+        backup_run: &mut Option<PathBuf>,
     ) -> R<()> {
         for (p, g) in &self.0 {
             if g.atoms
@@ -828,7 +900,8 @@ impl Groups {
                     return Err(err("E_TARGET_CHANGED", p));
                 }
                 let prior = physical(p)?;
-                let mut text = read_doc(p)?;
+                let before_text = read_doc(p)?;
+                let mut text = before_text.clone();
                 document::disjoint(
                     &text,
                     l.shared[p]
@@ -867,14 +940,27 @@ impl Groups {
                     if prior != physical(p)? || disk(situ_pal::entry(p), p)? != *p {
                         return Err(err("E_TARGET_CHANGED", p));
                     }
-                    directory(p.parent().ok_or_else(|| err("E_TARGET", p))?, true)?;
-                    disk(
-                        situ_pal::publish(
+                    let want_private = g.atoms.values().any(|a| a.private);
+                    let want_backup =
+                        !want_private && g.atoms.values().any(|a| a.backup) && m.is_some();
+                    if want_backup {
+                        backups.push(control::backup_bytes(
+                            env,
                             p,
-                            text.as_bytes(),
-                            m.is_some(),
-                            m.map(|m| m.permissions()),
-                        ),
+                            before_text.as_bytes(),
+                            backup_run,
+                        )?);
+                    }
+                    directory(p.parent().ok_or_else(|| err("E_TARGET", p))?, true)?;
+                    let publish_mode = if want_private {
+                        situ_pal::PublishMode::Private
+                    } else if let Some(meta) = &m {
+                        situ_pal::PublishMode::Exact(meta.permissions())
+                    } else {
+                        situ_pal::PublishMode::Default
+                    };
+                    disk(
+                        situ_pal::publish(p, text.as_bytes(), m.is_some(), publish_mode),
                         p,
                     )?;
                 }

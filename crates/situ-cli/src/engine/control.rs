@@ -1,5 +1,4 @@
 use super::*;
-use std::fs::Permissions;
 
 pub(super) fn requested_mode(r: &Resource, p: &Path) -> R<Option<u32>> {
     let mode = r
@@ -49,21 +48,32 @@ pub(super) fn local_mode(p: &Path, mode: Option<u32>) -> R<Option<u32>> {
         }))
     }
 }
-pub(super) fn permissions(mode: Option<u32>, old: Option<fs::Metadata>) -> Option<Permissions> {
+pub(super) fn publish_mode(
+    mode: Option<u32>,
+    old: Option<fs::Metadata>,
+    private: bool,
+) -> situ_pal::PublishMode {
+    if private || mode == Some(0o600) {
+        return situ_pal::PublishMode::Private;
+    }
     #[cfg(unix)]
     if let Some(n) = mode {
         use std::os::unix::fs::PermissionsExt;
-        return Some(Permissions::from_mode(n));
+        return situ_pal::PublishMode::Exact(fs::Permissions::from_mode(n));
     }
     #[cfg(not(unix))]
     let _ = mode;
-    old.map(|m| m.permissions())
-}
-pub(super) fn backup(env: &Env, r: &Row, run: &mut Option<PathBuf>) -> R<PathBuf> {
-    let bytes = disk(fs::read(&r.target), &r.target)?;
-    if Some(digest(&bytes)) != r.local {
-        return Err(err("E_TARGET_CHANGED", &r.target));
+    match old {
+        Some(m) => situ_pal::PublishMode::Exact(m.permissions()),
+        None => situ_pal::PublishMode::Default,
     }
+}
+pub(super) fn backup_bytes(
+    env: &Env,
+    target: &Path,
+    bytes: &[u8],
+    run: &mut Option<PathBuf>,
+) -> R<PathBuf> {
     let dir = env.state.join("backups");
     directory(&dir, true)?;
     if run.is_none() {
@@ -75,9 +85,16 @@ pub(super) fn backup(env: &Env, r: &Row, run: &mut Option<PathBuf>) -> R<PathBuf
         disk(situ_pal::sync_parent(&dir), &dir)?;
     }
     let run = run.as_ref().ok_or_else(|| err("E_BACKUP", &dir))?;
-    let dest = run.join(digest(r.target.as_os_str().as_encoded_bytes()));
-    disk(situ_pal::publish_private(&dest, &bytes, false), &dest)?;
+    let dest = run.join(digest(target.as_os_str().as_encoded_bytes()));
+    disk(situ_pal::publish_private(&dest, bytes, false), &dest)?;
     Ok(dest)
+}
+pub(super) fn backup(env: &Env, r: &Row, run: &mut Option<PathBuf>) -> R<PathBuf> {
+    let bytes = disk(fs::read(&r.target), &r.target)?;
+    if Some(digest(&bytes)) != r.local {
+        return Err(err("E_TARGET_CHANGED", &r.target));
+    }
+    backup_bytes(env, &r.target, &bytes, run)
 }
 pub(super) fn process_check(rows: &[Row]) -> R<()> {
     let names: BTreeSet<_> = rows
@@ -99,52 +116,21 @@ pub(super) fn check_process_names(names: &BTreeSet<String>, origin: &Path) -> R<
     if names.is_empty() {
         return Ok(());
     }
-    #[cfg(unix)]
-    {
-        let output = disk(
-            std::process::Command::new("/bin/ps")
-                .args(["-A", "-o", "comm="])
-                .output(),
-            origin,
-        )?;
-        if !output.status.success() {
-            return Err(err("E_PROCESS_PROBE", origin));
-        }
-        let text = String::from_utf8(output.stdout).map_err(|_| err("E_PROCESS_PROBE", origin))?;
-        for line in text.lines() {
-            let path = Path::new(line.trim());
-            if names
+    let running = situ_pal::running_user_processes().map_err(|_| err("E_PROCESS_PROBE", origin))?;
+    for entry in &running {
+        let matched = if cfg!(windows) {
+            names.iter().any(|n| n.eq_ignore_ascii_case(entry))
+        } else {
+            let path = Path::new(entry);
+            names
                 .iter()
                 .any(|n| path == Path::new(n) || path.file_name() == Some(n.as_str().as_ref()))
-            {
-                return Err(err("E_CONFLICT_PROCESS", origin));
-            }
+        };
+        if matched {
+            return Err(err("E_CONFLICT_PROCESS", origin));
         }
-        Ok(())
     }
-    #[cfg(not(unix))]
-    {
-        let exe = PathBuf::from(
-            std::env::var_os("SystemRoot").ok_or_else(|| err("E_PROCESS_PROBE", origin))?,
-        )
-        .join("System32/tasklist.exe");
-        let out = disk(
-            std::process::Command::new(exe)
-                .args(["/NH", "/FO", "CSV"])
-                .output(),
-            origin,
-        )?;
-        if !out.status.success() {
-            return Err(err("E_PROCESS_PROBE", origin));
-        }
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let name = line.trim_start_matches('"').split('"').next().unwrap_or("");
-            if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-                return Err(err("E_CONFLICT_PROCESS", origin));
-            }
-        }
-        Ok(())
-    }
+    Ok(())
 }
 pub(super) fn sync_blocked(rows: &[Row], groups: &shared::Groups, up: &Value) -> bool {
     let atoms = up

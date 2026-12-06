@@ -140,11 +140,14 @@ impl RuntimePath {
         )?;
         lua.set_memory_limit(32 * 1024 * 1024)?;
         let budget = Cell::new(0);
+        let exhausted = Rc::new(Cell::new(false));
+        let hook_exhausted = exhausted.clone();
         lua.set_hook(
             HookTriggers::new().every_nth_instruction(1000),
             move |_, _| {
                 budget.set(budget.get() + 1);
                 if budget.get() > 5000 {
+                    hook_exhausted.set(true);
                     Err(error("Lua instruction limit"))
                 } else {
                     Ok(VmState::Continue)
@@ -159,6 +162,70 @@ impl RuntimePath {
         ] {
             env.set(key, lua.globals().get::<Value>(key)?)?;
         }
+        // Expose pcall/xpcall while preventing scripts from catching instruction-limit termination.
+        let pcall_exhausted = exhausted.clone();
+        env.set(
+            "pcall",
+            lua.create_function(move |lua, (f, args): (Function, mlua::MultiValue)| {
+                if pcall_exhausted.get() {
+                    return Err(error("Lua instruction limit"));
+                }
+                match f.call::<mlua::MultiValue>(args) {
+                    Ok(vals) => {
+                        let mut out = mlua::MultiValue::with_capacity(vals.len() + 1);
+                        out.push_back(Value::Boolean(true));
+                        for v in vals {
+                            out.push_back(v);
+                        }
+                        Ok(out)
+                    }
+                    Err(err) => {
+                        if pcall_exhausted.get() {
+                            return Err(error("Lua instruction limit"));
+                        }
+                        let mut out = mlua::MultiValue::with_capacity(2);
+                        out.push_back(Value::Boolean(false));
+                        out.push_back(Value::String(lua.create_string(err.to_string())?));
+                        Ok(out)
+                    }
+                }
+            })?,
+        )?;
+        let xpcall_exhausted = exhausted.clone();
+        env.set(
+            "xpcall",
+            lua.create_function(
+                move |lua, (f, handler, args): (Function, Function, mlua::MultiValue)| {
+                    if xpcall_exhausted.get() {
+                        return Err(error("Lua instruction limit"));
+                    }
+                    match f.call::<mlua::MultiValue>(args) {
+                        Ok(vals) => {
+                            let mut out = mlua::MultiValue::with_capacity(vals.len() + 1);
+                            out.push_back(Value::Boolean(true));
+                            for v in vals {
+                                out.push_back(v);
+                            }
+                            Ok(out)
+                        }
+                        Err(err) => {
+                            if xpcall_exhausted.get() {
+                                return Err(error("Lua instruction limit"));
+                            }
+                            let msg = lua.create_string(err.to_string())?;
+                            let handled: Value = handler.call(msg)?;
+                            if xpcall_exhausted.get() {
+                                return Err(error("Lua instruction limit"));
+                            }
+                            let mut out = mlua::MultiValue::with_capacity(2);
+                            out.push_back(Value::Boolean(false));
+                            out.push_back(handled);
+                            Ok(out)
+                        }
+                    }
+                },
+            )?,
+        )?;
         let cache = lua.create_table()?;
         let loaded = env.clone();
         let snap = snap.clone();

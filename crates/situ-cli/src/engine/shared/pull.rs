@@ -6,6 +6,7 @@ use crate::engine::reverse::git_idle;
 pub(in crate::engine) struct PullPlan {
     pub(in crate::engine) atoms: Vec<Value>,
     pub(in crate::engine) blocked: Vec<Value>,
+    diffs: Vec<Value>,
     edits: BTreeMap<PathBuf, Rewrite>,
     stores: live::Reverse,
 }
@@ -108,12 +109,10 @@ fn rewrite_literal(
         ensure!(json_literal(slot)? == *repo, "manifest changed");
     }
     let mut v = local.clone();
-    if matches!(op.selector, Selector::Block { .. }) {
+    if let Selector::Block { prefix, .. } = &op.selector {
         let body = local.as_str().context("body")?;
         ensure!(
-            !body
-                .lines()
-                .any(|l| l.contains(" >>> ") || l.contains(" <<< ")),
+            !document::contains_block_marker(body, prefix),
             "embedded marker"
         );
         if slot.as_str().is_some_and(|s| s.ends_with('\n')) || body.ends_with('\n') {
@@ -146,6 +145,7 @@ impl Groups {
         let mut edits: BTreeMap<PathBuf, Rewrite> = BTreeMap::new();
         let mut atoms = stores.atoms.clone();
         let mut blocked = stores.blocked.clone();
+        let mut diffs = stores.diffs.clone();
         for (target, g) in &self.0 {
             for (key, op) in &g.atoms {
                 let Some(index) = op.pull else { continue };
@@ -185,13 +185,6 @@ impl Groups {
                 }
                 let rewrite = rewrite_at(&mut edits, &env.repo, &path)?;
                 if action == "pull" {
-                    if rewrite
-                        .doc
-                        .get("unit")
-                        .is_some_and(|u| u.get("when").is_some())
-                    {
-                        return Err(err("E_PULL_LOSSY", &path));
-                    }
                     rewrite.write = true;
                     let resource = rewrite
                         .doc
@@ -201,6 +194,17 @@ impl Groups {
                         .ok_or_else(|| err("E_PULL_LOSSY", &path))?;
                     rewrite_literal(resource, op, value.as_ref())
                         .map_err(|_| err("E_PULL_LOSSY", &path))?;
+                    if op.sensitive || op.private {
+                        diffs.push(json!({"id": op.id, "target": target, "redacted": true}));
+                    } else {
+                        diffs.push(json!({
+                            "id": op.id,
+                            "target": target,
+                            "manifest": path,
+                            "repo_value": op.value,
+                            "local_value": value
+                        }));
+                    }
                 }
                 rewrite
                     .baselines
@@ -218,12 +222,16 @@ impl Groups {
         Ok(PullPlan {
             atoms,
             blocked,
+            diffs,
             edits,
             stores,
         })
     }
 }
 impl PullPlan {
+    pub(in crate::engine) fn diffs(&self) -> Vec<Value> {
+        self.diffs.clone()
+    }
     pub(in crate::engine) fn commit(
         self,
         groups: &Groups,
@@ -251,7 +259,12 @@ impl PullPlan {
                 }
                 if rewrite.write {
                     disk(
-                        situ_pal::publish(&path, out.as_bytes(), true, Some(perm)),
+                        situ_pal::publish(
+                            &path,
+                            out.as_bytes(),
+                            true,
+                            situ_pal::PublishMode::Exact(perm),
+                        ),
                         &path,
                     )?;
                 }

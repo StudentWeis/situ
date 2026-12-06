@@ -91,7 +91,7 @@ fn identity(e: &Env, r: &Root, j: &Job, path_trust: bool) -> R<(Route, String)> 
         }
         let mut programs = BTreeMap::new();
         if id == "exec" {
-            for field in ["apply", "precheck", "check"] {
+            for field in ["apply", "precheck", "check", "cleanup"] {
                 if let Some(argv) = j.params.get(field) {
                     let argv = argv.as_array().ok_or_else(|| err("E_EXEC_ARGV", &j.dir))?;
                     let exe = resolve_program(
@@ -142,7 +142,7 @@ fn identity(e: &Env, r: &Root, j: &Job, path_trust: bool) -> R<(Route, String)> 
             Route::Native(programs),
             hash(&json!([
                 id,
-                env!("CARGO_PKG_VERSION"),
+                "builtin-v1",
                 if id == "exec" {
                     &j.declaration
                 } else {
@@ -221,6 +221,7 @@ pub(super) struct Host<'a> {
     pub action: String,
     pub auth: String,
     pub warnings: std::cell::RefCell<Vec<Value>>,
+    lua_rt: std::cell::RefCell<Option<situ_lua::RuntimePath>>,
 }
 impl<'a> Host<'a> {
     pub fn new(e: &'a Env, r: &'a Root, j: &Job) -> R<Self> {
@@ -249,6 +250,7 @@ impl<'a> Host<'a> {
             action,
             auth,
             warnings: Default::default(),
+            lua_rt: std::cell::RefCell::new(None),
         })
     }
     pub fn health(&self, j: &Job) -> R<Value> {
@@ -300,10 +302,12 @@ impl<'a> Host<'a> {
         j: &Job,
         method: &str,
         mut req: Value,
-        cb: Option<&mut dyn FnMut(Value) -> R<()>>,
+        mut cb: Option<&mut dyn FnMut(Value) -> R<()>>,
     ) -> R<Value> {
-        let fresh = Self::new(self.e, self.r, j)?;
-        fresh.check(j)?;
+        if matches!(method, "apply" | "apply_batch" | "cleanup") {
+            let fresh = Self::new(self.e, self.r, j)?;
+            fresh.check(j)?;
+        }
         for (k, v) in [
             ("params", j.params.clone()),
             ("home", json!(self.e.home)),
@@ -343,27 +347,56 @@ impl<'a> Host<'a> {
                 let o =
                     situ_pal::process::run_input(command, Duration::from_millis(*timeout), &line)
                         .map_err(|_| err("E_PLUGIN_PROCESS", program))?;
+                let non_empty: Vec<&[u8]> = o
+                    .stdout
+                    .split(|b| *b == b'\n')
+                    .filter(|s| !s.is_empty())
+                    .collect();
                 if !o.status.success() {
+                    if let Some(callback) = cb.as_mut() {
+                        for raw in &non_empty {
+                            if let Ok(v) = serde_json::from_slice::<Value>(raw)
+                                && let Some(cp) = v.get("checkpoint")
+                            {
+                                let _ = callback(cp.clone());
+                            }
+                        }
+                    }
                     return Err(err("E_PLUGIN_PROCESS", program));
                 }
-                let mut lines = o.stdout.split(|b| *b == b'\n');
-                let first = lines.next().unwrap_or_default();
-                if lines.any(|s| !s.is_empty()) {
+                let Some((last, prior)) = non_empty.split_last() else {
                     return Err(err("E_PLUGIN_PROTOCOL", program));
+                };
+                for raw in prior {
+                    let v: Value = serde_json::from_slice(raw)
+                        .map_err(|_| err("E_PLUGIN_PROTOCOL", program))?;
+                    let Some(cp) = v.get("checkpoint") else {
+                        return Err(err("E_PLUGIN_PROTOCOL", program));
+                    };
+                    if let Some(callback) = cb.as_mut() {
+                        callback(cp.clone())?;
+                    } else {
+                        return Err(err("E_PLUGIN_PROTOCOL", program));
+                    }
                 }
-                serde_json::from_slice(first).map_err(|_| err("E_PLUGIN_PROTOCOL", program))
+                serde_json::from_slice(last).map_err(|_| err("E_PLUGIN_PROTOCOL", program))
             }
             Route::Lua { local, lock } => {
-                let data = PathBuf::from(self.e.expand("${data_dir}", &j.dir, 0)?);
-                let cache = situ_pack::Cache::new(&data);
-                let rt = situ_lua::RuntimePath::load(
-                    &self.e.repo,
-                    local.as_deref(),
-                    &cache,
-                    lock,
-                    &lock.plugins.iter().map(|l| l.tree_hash.clone()).collect(),
-                )
-                .map_err(|_| err("E_PLUGIN_LOAD", &j.dir))?;
+                let mut cached = self.lua_rt.borrow_mut();
+                if cached.is_none() || matches!(method, "apply" | "apply_batch" | "cleanup") {
+                    let data = PathBuf::from(self.e.expand("${data_dir}", &j.dir, 0)?);
+                    let cache = situ_pack::Cache::new(&data);
+                    let rt = situ_lua::RuntimePath::load(
+                        &self.e.repo,
+                        local.as_deref(),
+                        &cache,
+                        lock,
+                        &lock.plugins.iter().map(|l| l.tree_hash.clone()).collect(),
+                    )
+                    .map_err(|_| err("E_PLUGIN_LOAD", &j.dir))?;
+                    *cached = Some(rt);
+                }
+                let rt = cached.as_ref().unwrap();
                 use situ_lua::Method as M;
                 let method = match method {
                     "health" => M::Health,
@@ -419,11 +452,38 @@ fn plugin_error(x: &anyhow::Error, dir: &Path) -> Diagnostic {
     for k in [
         "E_ISOLATED_EXEC",
         "E_ISOLATED_HOST_IPC",
+        "E_ISOLATED_WRITE_ESCAPE",
         "E_PLUGIN_MISSING",
+        "E_PLUGIN_UNKNOWN",
+        "E_PLUGIN_PLATFORM",
+        "E_PLUGIN_METHOD",
+        "E_PLUGIN_PARAMS",
+        "E_PLUGIN_CONTEXT",
         "E_STORE_PATH",
-        "E_EXEC_ARGV",
+        "E_STORE_DOMAIN",
+        "E_STORE_KEY",
         "E_STORE_TYPE",
+        "E_STORE_COPY_PERMISSIONS",
+        "E_STORE_COPY",
+        "E_STORE_READ",
+        "E_STORE_VERIFY",
+        "E_DEFAULTS_ACCESS",
+        "E_DCONF_ACCESS",
+        "E_EXEC_ARGV",
+        "E_EXEC_NATIVE_REQUIRED",
+        "E_EXEC_BATCH_REQUIRED",
+        "E_EXEC_BATCH_ARG",
+        "E_EXEC_BATCH_PLATFORM",
+        "E_PROCESS_TIMEOUT_RANGE",
+        "E_EFFECT_FAILED",
+        "E_SERVICE_ID",
+        "E_SERVICE_ANCHOR",
+        "E_SERVICE_PROBE",
+        "E_SERVICE_BUSY",
+        "E_SERVICE_DISPATCH",
+        "E_TASK_XML",
         "E_OWNER_CONFLICT",
+        "E_TARGET_HARDLINK",
     ] {
         if code.starts_with(k) {
             return err(k, dir);

@@ -8,6 +8,7 @@ pub enum Format {
     Json,
     Jsonc,
     Toml,
+    Ini,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Selector {
@@ -73,6 +74,7 @@ pub fn fingerprint(v: &Option<Value>) -> String {
 }
 use jsonc_parser::cst::CstObject;
 mod adoption;
+mod ini;
 mod transaction;
 pub use adoption::{Adoption, Legacy};
 use anyhow::{Context, Result, bail, ensure};
@@ -118,6 +120,17 @@ fn unique(n: &CstNode) -> Result<()> {
     }
     Ok(())
 }
+/// Returns true if any line in `text` starts with a block delimiter for `prefix`.
+/// Shell here-strings (`cmd <<< "$var"`) and shift operators (`a >>> b`) are allowed.
+pub fn contains_block_marker(text: &str, prefix: &str) -> bool {
+    let open = format!("{prefix} >>> ");
+    let close = format!("{prefix} <<< ");
+    text.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with(&open) || trimmed.starts_with(&close)
+    })
+}
+
 fn block(doc: &str, prefix: &str, marker: &str) -> Result<Option<(usize, usize, usize, usize)>> {
     let begin = format!("{prefix} >>> {marker}");
     let end = format!("{prefix} <<< {marker}");
@@ -178,12 +191,7 @@ pub fn edit(
         let replacement = match next {
             Some(value) => {
                 let text = value.as_str().context("block body")?;
-                ensure!(
-                    !text
-                        .lines()
-                        .any(|l| l.contains(" >>> ") || l.contains(" <<< ")),
-                    "embedded marker"
-                );
+                ensure!(!contains_block_marker(text, prefix), "embedded marker");
                 let body = text.replace('\n', nl);
                 let sep = if body.is_empty() { "" } else { nl };
                 format!("{prefix} >>> {marker}{nl}{body}{sep}{prefix} <<< {marker}{nl}")
@@ -203,6 +211,12 @@ pub fn edit(
         };
         return Ok((old, out, range.is_some()));
     }
+    if format == Format::Ini {
+        let Selector::Field(path) = sel else {
+            bail!("unsupported INI selector");
+        };
+        return ini::edit(bom, src, nl, path, change);
+    }
     let path = sel.path().context("selector")?;
     let (key, parents) = path.split_last().context("empty path")?;
     let raw = if src.trim().is_empty() { "{}" } else { src };
@@ -215,7 +229,7 @@ pub fn edit(
         ..Default::default()
     };
     let (json, mut cst) = match format {
-        Format::Text => bail!("kind"),
+        Format::Text | Format::Ini => bail!("kind"),
         Format::Toml => (
             serde_json::to_value(toml::from_str::<toml::Table>(src)?)?,
             None,

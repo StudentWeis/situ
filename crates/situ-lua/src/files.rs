@@ -344,12 +344,12 @@ pub(crate) fn writes(lua: &Lua, t: &Table, ctx: &Context<'_>) -> mlua::Result<()
                     }
                     #[cfg(windows)]
                     {
-                        let perms = if old.is_some() {
-                            Some(fs::metadata(&e.path)?.permissions())
+                        let mode = if old.is_some() {
+                            situ_pal::PublishMode::Exact(fs::metadata(&e.path)?.permissions())
                         } else {
-                            None
+                            situ_pal::PublishMode::Private
                         };
-                        situ_pal::publish(&e.path, &s.as_bytes(), old.is_some(), perms)?;
+                        situ_pal::publish(&e.path, &s.as_bytes(), old.is_some(), mode)?;
                         Ok(())
                     }
                     #[cfg(unix)]
@@ -382,12 +382,23 @@ pub(crate) fn writes(lua: &Lua, t: &Table, ctx: &Context<'_>) -> mlua::Result<()
                                 );
                                 e.dir.rename(&tmp, &e.dir, &e.name)?;
                             } else {
-                                e.dir.hard_link(&tmp, &e.dir, &e.name)?;
+                                if let Err(err) = e.dir.hard_link(&tmp, &e.dir, &e.name) {
+                                    if matches!(
+                                        err.kind(),
+                                        std::io::ErrorKind::Unsupported
+                                            | std::io::ErrorKind::PermissionDenied
+                                    ) && present(e.dir.symlink_metadata(&e.name))?.is_none()
+                                    {
+                                        e.dir.rename(&tmp, &e.dir, &e.name)?;
+                                    } else {
+                                        return Err(err.into());
+                                    }
+                                }
                             }
                             Ok(())
                         })();
                         if result.is_err() || old.is_none() {
-                            e.dir.remove_file(&tmp)?;
+                            let _ = e.dir.remove_file(&tmp);
                         }
                         result?;
                         // Capability-directory handles can be O_PATH on Linux and cannot be

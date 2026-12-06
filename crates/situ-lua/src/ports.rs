@@ -27,17 +27,17 @@ impl Store for Port<'_> {
     fn describe(&self) -> Result<Description> {
         self.invoke(Method::Describe, Json::Null, None)
     }
-    fn read_batch(&self, params: &Json, keys: &[String]) -> Result<Batch<Observation>> {
+    fn read_batch(&self, params: &Json, items: &[ReadItem]) -> Result<Batch<Observation>> {
         self.invoke(
             Method::ReadBatch,
-            json!({"params":params,"keys":keys}),
+            json!({"params":params,"items":items}),
             None,
         )
     }
-    fn apply_batch(&self, params: &Json, intents: &[WriteIntent]) -> Result<Batch<WriteResult>> {
+    fn apply_batch(&self, params: &Json, items: &[WriteIntent]) -> Result<Batch<WriteResult>> {
         self.invoke(
             Method::ApplyBatch,
-            json!({"params":params,"intents":intents}),
+            json!({"params":params,"items":items}),
             None,
         )
     }

@@ -118,3 +118,70 @@ fn exec_probes_change_only_after_the_declared_action() {
     assert_eq!(fs::read(marker).unwrap(), b"$(not expanded)");
     assert_eq!(call("exec", "inspect", &req).unwrap()["status"], "ok");
 }
+
+#[cfg(unix)]
+#[test]
+fn exec_supports_env_cwd_custom_pending_codes_and_cleanup() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let home = tempdir().unwrap();
+    let sub = home.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let program = home.path().join("fixture");
+    fs::write(
+        &program,
+        "#!/bin/sh\ncase \"$1\" in\ncheck) test -f marker || exit 1;;\napply) printf '%s:%s' \"$SITU_TEST_VAL\" \"$(pwd)\" > marker;;\ncleanup) rm -f marker;;\nesac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let req = json!({
+        "isolated_home": false,
+        "unit_dir": home.path(),
+        "params": {
+            "check": [program, "check"],
+            "apply": [program, "apply"],
+            "cleanup": [program, "cleanup"],
+            "cwd": "sub",
+            "env": {"SITU_TEST_VAL": "hello"},
+            "pending_exit_codes": [1],
+            "synchronous": true
+        }
+    });
+    assert_eq!(call("exec", "inspect", &req).unwrap()["status"], "pending");
+    assert_eq!(call("exec", "apply", &req).unwrap()["settled"], true);
+    let content = fs::read_to_string(sub.join("marker")).unwrap();
+    assert!(content.starts_with("hello:"), "{content}");
+    assert_eq!(call("exec", "inspect", &req).unwrap()["status"], "ok");
+    assert_eq!(call("exec", "cleanup", &req).unwrap()["settled"], true);
+    assert!(!sub.join("marker").exists());
+}
+
+#[test]
+fn win_reg_allows_empty_default_value_name_and_defaults_accepts_data_and_date() {
+    let home = tempdir().unwrap();
+    let req = json!({
+        "home": home.path(),
+        "isolated_home": true,
+        "params": {"path": "HKCU\\Software\\Classes\\SituTest"},
+        "items": [{"key": "", "op_id": "op1", "expected": null, "value": {"type": "string", "value": "SituDoc"}}]
+    });
+    assert_eq!(
+        call("win-reg", "apply_batch", &req).unwrap()["items"][0]["outcome"],
+        "committed"
+    );
+    let read = call("win-reg", "read_batch", &req).unwrap();
+    assert_eq!(read["items"][0]["key"], "");
+    assert_eq!(read["items"][0]["value"]["value"], "SituDoc");
+
+    let mac = json!({
+        "home": home.path(),
+        "isolated_home": true,
+        "params": {"domain": "NSGlobalDomain"},
+        "items": [
+            {"key": "raw", "op_id": "m1", "expected": null, "value": {"type": "data", "value": [1, 2, 3]}},
+            {"key": "when", "op_id": "m2", "expected": null, "value": {"type": "date", "value": "2026-01-01T00:00:00Z"}}
+        ]
+    });
+    let res = call("macos-defaults", "apply_batch", &mac).unwrap();
+    assert_eq!(res["items"][0]["outcome"], "committed");
+    assert_eq!(res["items"][1]["outcome"], "committed");
+}

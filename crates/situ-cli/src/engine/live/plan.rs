@@ -93,7 +93,7 @@ pub(super) fn jobs(
                 {
                     return Err(err("E_STORE_CONSTRAINT", &dir));
                 }
-                if k.is_empty() || k.contains('\0') {
+                if (k.is_empty() && s.store != "win-reg") || k.contains('\0') {
                     return Err(err("E_STORE_KEY", &dir));
                 }
                 make(
@@ -103,7 +103,14 @@ pub(super) fn jobs(
                     s.stage.clone().unwrap_or_default(),
                     vec![],
                     &s.conflict_processes,
-                    json!({"direction":direction,"on_remove":s.on_remove.unwrap_or(r.defaults.on_remove),"constraint":constraint,"index":index,"reversible":v==desired && !v.to_string().contains("${") && s.when.feature.is_none() && s.when.os.is_empty()}),
+                    json!({
+                        "direction": direction,
+                        "on_remove": s.on_remove.unwrap_or(r.defaults.on_remove),
+                        "constraint": constraint,
+                        "index": index,
+                        "sensitive": s.sensitive,
+                        "reversible": v == desired && !v.to_string().contains("${")
+                    }),
                     Task::Store { key: k, desired },
                 )?;
             }
@@ -164,12 +171,7 @@ pub(super) fn resolve_claims(j: &Job, e: &Env, desc: &Value) -> R<Vec<Claim>> {
                 }
                 let mut p = disk(situ_pal::entry(raw), raw)?;
                 if let Some(m) = metadata(&p)? {
-                    let linked = m.is_symlink();
-                    #[cfg(windows)]
-                    let linked = {
-                        use std::os::windows::fs::MetadataExt;
-                        linked || m.file_attributes() & 0x400 != 0
-                    };
+                    let linked = situ_pal::is_link_metadata(&m);
                     if linked && e.isolated {
                         return Err(err("E_ISOLATED_WRITE_ESCAPE", &p));
                     }
@@ -269,6 +271,32 @@ pub(in super::super) fn preflight(
         .into_par_iter()
         .map(|jobs| {
             let mut p = Plan::default();
+            // Prefetch keys for built-in stores in one batch read per store declaration.
+            let mut prefetched: BTreeMap<String, store::Read> = BTreeMap::new();
+            let mut store_groups: BTreeMap<(&str, String), Vec<&Job>> = BTreeMap::new();
+            for j in &jobs {
+                if e.only.as_ref().is_some_and(|id| id != &j.id) {
+                    continue;
+                }
+                if matches!(j.plugin.as_str(), "macos-defaults" | "dconf" | "win-reg")
+                    && matches!(j.task, Task::Store { .. })
+                    && l.live.stores.get(&j.id).is_none_or(|s| !s.unresolved())
+                    && !l.live.cleanup_intents.contains_key(&j.id)
+                {
+                    store_groups
+                        .entry((owner(&j.id), j.params.to_string()))
+                        .or_default()
+                        .push(j);
+                }
+            }
+            for group in store_groups.into_values() {
+                if group.len() > 1
+                    && let Ok(h) = Host::new(e, r, group[0])
+                    && let Ok(batch) = store::read_many(&group, &h, l)
+                {
+                    prefetched.extend(batch);
+                }
+            }
             for mut j in jobs {
                 if e.only.as_ref().is_some_and(|id| id != &j.id) {
                     continue;
@@ -285,7 +313,8 @@ pub(in super::super) fn preflight(
                         store::bind(&mut j, s, claims, e)?;
                     }
                     let h = Host::new(e, r, &j)?;
-                    if l.live.cleanup_intents.contains_key(&j.id) {
+                    if let Some(op_id) = l.live.cleanup_intents.get(&j.id) {
+                        j.evidence = json!({"intent_digest": cleanup_intent_digest(&j.id, op_id)});
                         return Err(err("E_CLEANUP_OUTCOME_UNKNOWN", &j.dir));
                     }
                     j.action_digest = h.action.clone();
@@ -354,7 +383,8 @@ pub(in super::super) fn preflight(
                                             ) => {}
                                 _ => return Err(err("E_STORE_CONCURRENCY", &j.dir)),
                             };
-                            store::inspect(&mut j, &h, l)?;
+                            let pre = prefetched.remove(&j.id);
+                            store::inspect_with_read(&mut j, &h, l, pre)?;
                         }
                         Task::Effect {
                             policy, version, ..
@@ -438,14 +468,18 @@ pub(in super::super) fn preflight(
                     p.warnings.extend(h.warnings.take());
                     Ok(())
                 };
-                if let Err(Diagnostic(code, file, _)) = check() {
+                if let Err(Diagnostic(code, file, _, _)) = check() {
                     let code = if unresolved.is_some() {
                         "E_STORE_OUTCOME_UNKNOWN"
                     } else {
                         code
                     };
                     j.decision = code;
-                    p.issues.push(json!({"code":code,"file":file,"id":j.id}));
+                    let mut issue = json!({"code":code,"file":file,"id":j.id});
+                    if let Some(d) = j.evidence.get("intent_digest").filter(|v| v.is_string()) {
+                        issue["intent_digest"] = d.clone();
+                    }
+                    p.issues.push(issue);
                 }
                 p.jobs.push(j);
             }
@@ -481,8 +515,17 @@ pub(in super::super) fn preflight(
             {
                 match removal::prepare(id, claims, e, r, l) {
                     Ok(remove) => p.removals.push(remove),
-                    Err(Diagnostic(code, file, _)) => {
-                        p.issues.push(json!({"code":code,"file":file,"id":id,"receipt_digest":removal::digest_receipt(id,l)}))
+                    Err(Diagnostic(code, file, _, _)) => {
+                        let mut issue = json!({
+                            "code": code,
+                            "file": file,
+                            "id": id,
+                            "receipt_digest": removal::digest_receipt(id, l)
+                        });
+                        if let Some(op_id) = l.live.cleanup_intents.get(id) {
+                            issue["intent_digest"] = json!(cleanup_intent_digest(id, op_id));
+                        }
+                        p.issues.push(issue);
                     }
                 };
             }

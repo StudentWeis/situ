@@ -14,24 +14,24 @@ name = "situ"
 path = "src/main.rs"
 
 [dependencies]
-blake3 = "1"
-glob = "0.3"
+blake3.workspace = true
+glob.workspace = true
 rayon = "1"
-walkdir = "2"
-tempfile = "3"
-situ-lua = { path = "../situ-lua" }
-situ-pack = { path = "../situ-pack" }
-situ-plugins = { path = "../situ-plugins" }
-situ-protocol = { path = "../situ-protocol" }
-situ-core = { path = "../situ-core" }
-situ-pal = { path = "../situ-pal" }
+walkdir.workspace = true
+tempfile.workspace = true
+situ-lua.workspace = true
+situ-pack.workspace = true
+situ-plugins.workspace = true
+situ-protocol.workspace = true
+situ-core.workspace = true
+situ-pal.workspace = true
 clap = { version = "4", features = ["derive"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-toml = "1"
-toml_edit = { version = "0.25", features = ["serde"] }
-anyhow = "1"
-schemars = "1"
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+anyhow.workspace = true
+schemars.workspace = true
 
 [lints]
 workspace = true

@@ -139,9 +139,7 @@ impl Inputs {
                     };
                     let literal = r.get("type").and_then(|v| v.as_str()) == Some("file")
                         && !src.contains("${")
-                        && raw == real
-                        && r.get("when").is_none()
-                        && doc.get("unit").and_then(|v| v.get("when")).is_none();
+                        && raw == real;
                     let eol = match r.get("eol").and_then(|v| v.as_str()).unwrap_or("preserve") {
                         "lf" => Eol::Lf,
                         "crlf" => Eol::Crlf,
@@ -246,9 +244,12 @@ impl Whole<'_> {
         if self.write {
             git_idle(r.source.parent().unwrap_or(&env.repo))?;
             let m = check_source(env, &r.source)?;
-            if let Err(e) =
-                situ_pal::publish_checked(&r.source, &self.bytes, Some(m.permissions()), &r.payload)
-            {
+            if let Err(e) = situ_pal::publish_checked(
+                &r.source,
+                &self.bytes,
+                situ_pal::PublishMode::Exact(m.permissions()),
+                &r.payload,
+            ) {
                 return if e.to_string() == "E_TARGET_CHANGED" {
                     Err(err("E_SOURCE_CHANGED", &r.source))
                 } else {
@@ -273,6 +274,34 @@ impl Whole<'_> {
             },
         );
         save(env, &root.repo_id, ledger)
+    }
+    fn diff_entry(&self) -> Option<Value> {
+        if !self.write {
+            return None;
+        }
+        if self.row.sensitive || self.row.private {
+            return Some(json!({
+                "target": self.row.target,
+                "source": self.row.source,
+                "redacted": true
+            }));
+        }
+        let repo_text = std::str::from_utf8(&self.row.payload).ok()?;
+        let local_text = std::str::from_utf8(&self.bytes).ok()?;
+        situ_core::diff::unified(
+            &format!("repo:{}", self.row.source.display()),
+            &format!("local:{}", self.row.target.display()),
+            repo_text,
+            local_text,
+            3,
+        )
+        .map(|unified| {
+            json!({
+                "target": self.row.target,
+                "source": self.row.source,
+                "unified": unified
+            })
+        })
     }
 }
 
@@ -314,7 +343,7 @@ fn whole_plan<'a>(
                 check_source(env, &r.source)?;
                 inventory.inverse(r, &bytes)
             })();
-            if let Err(Diagnostic(code, p, 3)) = &validation {
+            if let Err(Diagnostic(code, p, 3, _)) = &validation {
                 blocked.push(json!({"unit":r.unit,"target":r.target,"file":p,"code":code}));
                 continue;
             }
@@ -347,6 +376,7 @@ pub(super) fn run(
     write: bool,
     only: bool,
     expect: Option<&str>,
+    include_diffs: bool,
 ) -> R<(Value, u8)> {
     // Snapshot before any plan builder reads a manifest. Compare the complete set
     // before the first publication, not just when each individual file is visited.
@@ -403,7 +433,17 @@ pub(super) fn run(
         .to_string()
         .as_bytes(),
     );
-    let report = json!({"plan_digest":plan,"atoms":atoms,"blocked":blocked});
+    let mut report = json!({"plan_digest":plan,"atoms":atoms,"blocked":blocked});
+    if include_diffs && !write {
+        let mut diffs = Vec::new();
+        for job in &whole {
+            if let Some(d) = job.diff_entry() {
+                diffs.push(d);
+            }
+        }
+        diffs.extend(shared.diffs());
+        report["diffs"] = json!(diffs);
+    }
     if !blocked.is_empty() {
         return Ok((report, 3));
     }
@@ -424,7 +464,7 @@ pub(super) fn run(
     }
     let (rows2, groups2) = preflight(env, &fresh, ledger, others, selection)?;
     let (fresh_report, code) = run(
-        env, &fresh, ledger, others, selection, &rows2, &groups2, false, only, None,
+        env, &fresh, ledger, others, selection, &rows2, &groups2, false, only, None, false,
     )?;
     if code != 0
         || fresh_report["plan_digest"] != plan
@@ -450,11 +490,12 @@ pub(super) fn run(
         }
         shared.commit(groups, env, root, ledger, &mut done)
     })();
-    if let Err(Diagnostic(code, path, status)) = result {
-        return Ok((
-            json!({"code":code,"file":path,"completed":done}),
-            if done.is_empty() { status } else { 1 },
-        ));
+    if let Err(Diagnostic(code, path, status, io_kind)) = result {
+        let mut out = json!({"code":code,"file":path,"completed":done});
+        if let Some(kind) = io_kind {
+            out["io_kind"] = json!(kind);
+        }
+        return Ok((out, if done.is_empty() { status } else { 1 }));
     }
     Ok((json!({"plan_digest":plan,"completed":done}), 0))
 }
