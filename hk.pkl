@@ -2,7 +2,7 @@
 amends "hk:/Config.pkl"
 import "hk:/Builtins.pkl"
 
-min_hk_version = "2.15.0"
+min_hk_version = "2.16.0"
 fail_fast = false
 recheck_after_fix = true
 
@@ -90,8 +90,8 @@ steps {
     check = preCommitCheck("check-yaml")
   }
   ["check-shebang-scripts-are-executable"] = (Builtins.check_shebang_scripts_are_executable) {
-    // Cargo compiles Rust inner attributes (#![...]); the two VM drivers are run with bash.
-    exclude = List("**/*.rs", "validation/platform/linux-lima.sh", "validation/platform/windows-cross.sh")
+    // The two VM drivers are run with bash.
+    exclude = List("validation/platform/linux-lima.sh", "validation/platform/windows-cross.sh")
     depends = List("fix-byte-order-marker")
   }
   ["check-executables-have-shebangs"] = (Builtins.check_executables_have_shebangs) {
