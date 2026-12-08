@@ -173,7 +173,10 @@ pub(super) fn expand_resource(
                 ..Default::default()
             };
             let mut items = vec![];
+            // The prefix is already canonicalized and checked against the repository.
             for item in walkdir::WalkDir::new(&base)
+                .follow_root_links(false)
+                .follow_links(false)
                 .min_depth(1)
                 .sort_by_file_name()
             {

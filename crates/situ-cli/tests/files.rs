@@ -360,6 +360,11 @@ u='u'
     let tree = s.repo.join("u/tree/sub");
     fs::create_dir_all(&tree).unwrap();
     fs::write(tree.join("a.txt"), "alpha\n").unwrap();
+    let outside = s.repo.join("u/outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("outside.txt"), "not a glob source").unwrap();
+    symlink(&outside, tree.join("linked-dir")).unwrap();
+    symlink(outside.join("outside.txt"), tree.join("linked.txt")).unwrap();
     fs::write(s.repo.join("u/regular.txt"), "initial\n").unwrap();
     fs::write(
         s.repo.join("u/tmpl"),
@@ -414,6 +419,8 @@ when={os=['unix']}
         fs::read_to_string(s.home.join("copied/sub/a.txt")).unwrap(),
         "alpha\n"
     );
+    assert!(!s.home.join("copied/sub/linked-dir").exists());
+    assert!(!s.home.join("copied/sub/linked.txt").exists());
     // Non-private regular files inherit umask instead of forced 0o600.
     let baseline = s.home.join("umask-probe");
     fs::write(&baseline, b"x").unwrap();

@@ -212,12 +212,7 @@ pub(crate) fn reads(lua: &Lua) -> mlua::Result<Table> {
     t.set(
         "find",
         lua.create_function(|_, (root, name): (String, String)| {
-            for (i, e) in walkdir::WalkDir::new(plugin_path(&root))
-                .sort_by_file_name()
-                .max_depth(64)
-                .into_iter()
-                .enumerate()
-            {
+            for (i, e) in read_walk(&plugin_path(&root)).into_iter().enumerate() {
                 if i >= 8192 {
                     return Err(error("search too large"));
                 }
@@ -236,13 +231,7 @@ pub(crate) fn reads(lua: &Lua) -> mlua::Result<Table> {
             let root = plugin_path(&root);
             let root = root.as_ref();
             let mut v = Vec::new();
-            for (i, e) in walkdir::WalkDir::new(root)
-                .min_depth(1)
-                .sort_by_file_name()
-                .max_depth(64)
-                .into_iter()
-                .enumerate()
-            {
+            for (i, e) in read_walk(root).min_depth(1).into_iter().enumerate() {
                 if i >= 8192 {
                     return Err(error("glob search too large"));
                 }
@@ -272,6 +261,15 @@ pub(crate) fn reads(lua: &Lua) -> mlua::Result<Table> {
     )?;
     Ok(t)
 }
+fn read_walk(root: &Path) -> walkdir::WalkDir {
+    // Honor an explicitly selected root alias without following links inside it.
+    walkdir::WalkDir::new(root)
+        .follow_root_links(true)
+        .follow_links(false)
+        .sort_by_file_name()
+        .max_depth(64)
+}
+
 #[derive(Clone)]
 struct Guard {
     claims: Vec<Claim>,

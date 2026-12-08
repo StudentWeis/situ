@@ -172,6 +172,54 @@ fn isolated_tree_claim_does_not_enter_a_linked_directory() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn read_walk_follows_the_explicit_root_but_not_nested_links() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path();
+    let module = repo.join("lua/walker");
+    let tree = repo.join("tree");
+    let outside = repo.join("outside");
+    let alias = repo.join("alias");
+    fs::create_dir_all(&module)?;
+    fs::create_dir(&tree)?;
+    fs::create_dir(&outside)?;
+    fs::write(tree.join("z.txt"), "")?;
+    fs::write(tree.join("a.txt"), "")?;
+    fs::write(outside.join("outside.txt"), "")?;
+    std::os::unix::fs::symlink(&tree, &alias)?;
+    std::os::unix::fs::symlink(&outside, tree.join("nested"))?;
+    fs::write(
+        module.join("init.lua"),
+        r#"return {inspect=function(req)
+            local ok = pcall(situ.fs.glob, req.root .. "/missing", "*.txt")
+            return {
+                found=situ.fs.find(req.root, "a.txt"),
+                glob=situ.fs.glob(req.root, "**/*.txt"),
+                followed=situ.fs.find(req.root, "outside.txt") ~= nil,
+                missing_error=not ok,
+            }
+        end}"#,
+    )?;
+    let result = load(repo)?.call(
+        "walker",
+        Method::Inspect,
+        &json!({"root": alias}),
+        &Context::default(),
+        None,
+    )?;
+    assert_eq!(
+        result,
+        json!({
+            "found": alias.join("a.txt"),
+            "glob": [alias.join("a.txt"), alias.join("z.txt")],
+            "followed": false,
+            "missing_error": true,
+        }),
+    );
+    Ok(())
+}
+
 #[test]
 fn pcall_catches_codec_errors_but_never_bypasses_instruction_limit() -> Result<()> {
     let tmp = tempfile::tempdir()?;
