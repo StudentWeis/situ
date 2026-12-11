@@ -72,7 +72,7 @@ pub(super) fn jobs(
                 continue;
             }
             if !valid_id(&s.name)
-                || s.values.is_empty()
+                || (s.values.is_empty() && !matches!(s.pull_new_keys, PullNewKeys::Discover))
                 || !matches!(s.stage.as_deref(), None | Some("files" | "stores"))
             {
                 return Err(err("E_STORE_DECLARATION", &dir));
@@ -84,7 +84,8 @@ pub(super) fn jobs(
                     .or(r.defaults.direction.as_deref())
                     .unwrap_or("one_way");
                 let constraint = s.constraints.get(&k).cloned().unwrap_or_default();
-                let desired = expand(v.clone(), e, &dir)?;
+                let expanded = expand(v.clone(), e, &dir)?;
+                let (desired, _shorthand) = normalize_store_value(&expanded);
                 if !matches!(direction, "one_way" | "two_way")
                     || s.allowed_keys
                         .as_ref()
@@ -109,7 +110,7 @@ pub(super) fn jobs(
                         "constraint": constraint,
                         "index": index,
                         "sensitive": s.sensitive,
-                        "reversible": v == desired && !v.to_string().contains("${")
+                        "reversible": v == expanded && !v.to_string().contains("${")
                     }),
                     Task::Store { key: k, desired },
                 )?;
@@ -143,6 +144,78 @@ pub(super) fn jobs(
         }
     }
     Ok((out, active))
+}
+
+pub(super) struct DiscoverStore {
+    pub unit: String,
+    pub dir: PathBuf,
+    pub index: usize,
+    pub name: String,
+    pub plugin: String,
+    pub params: Value,
+    pub declared_keys: BTreeSet<String>,
+    pub allowed_keys: Option<BTreeSet<String>>,
+    pub constraints: BTreeMap<String, Constraint>,
+    pub sensitive: bool,
+    pub prefer_shorthand: bool,
+    pub pull_new_keys: PullNewKeys,
+}
+
+pub(super) fn two_way_stores(
+    e: &Env,
+    r: &Root,
+    l: &Ledger,
+    selection: &[String],
+) -> R<Vec<DiscoverStore>> {
+    let mut out = Vec::new();
+    for (unit, dir, u) in units(e, r, selection)? {
+        if !valid_id(&unit) || u.unit.name != unit {
+            return Err(err("E_UNIT_NAME", &dir));
+        }
+        if !u.unit.when.enabled(r, l, &dir)? {
+            continue;
+        }
+        for (index, s) in u.stores.into_iter().enumerate() {
+            if !s.when.enabled(r, l, &dir)? {
+                continue;
+            }
+            let direction = s
+                .direction
+                .as_deref()
+                .or(r.defaults.direction.as_deref())
+                .unwrap_or("one_way");
+            if direction != "two_way" {
+                continue;
+            }
+            if !valid_id(&s.name)
+                || (s.values.is_empty() && !matches!(s.pull_new_keys, PullNewKeys::Discover))
+                || !plugin_id(&s.store)
+            {
+                return Err(err("E_STORE_DECLARATION", &dir));
+            }
+            let params = expand(s.params, e, &dir)?;
+            if !params.is_object() {
+                return Err(err("E_PLUGIN_PARAMS", &dir));
+            }
+            let prefer_shorthand =
+                s.values.is_empty() || s.values.values().all(|v| normalize_store_value(v).1);
+            out.push(DiscoverStore {
+                unit: unit.clone(),
+                dir: dir.clone(),
+                index,
+                name: s.name,
+                plugin: s.store,
+                params,
+                declared_keys: s.values.keys().cloned().collect(),
+                allowed_keys: s.allowed_keys,
+                constraints: s.constraints,
+                sensitive: s.sensitive,
+                prefer_shorthand,
+                pull_new_keys: s.pull_new_keys,
+            });
+        }
+    }
+    Ok(out)
 }
 fn location<'a>(d: &'a Value, p: &'a Value) -> Option<&'a str> {
     d.get("target")
@@ -544,5 +617,40 @@ pub(in super::super) fn preflight(
     Ok(p)
 }
 pub(in super::super) fn trust(e: &Env, r: &Root, path: bool) -> R<()> {
-    dispatch::grant(e, r, &jobs(e, r, None, &[])?.0, path)
+    let mut all = jobs(e, r, None, &[])?.0;
+    for (unit, dir, u) in units(e, r, &[])? {
+        if !valid_id(&unit) || u.unit.name != unit {
+            return Err(err("E_UNIT_NAME", &dir));
+        }
+        for s in u.stores {
+            if s.values.is_empty() && matches!(s.pull_new_keys, PullNewKeys::Discover) {
+                if !valid_id(&s.name) || !plugin_id(&s.store) {
+                    return Err(err("E_STORE_DECLARATION", &dir));
+                }
+                let params = expand(s.params, e, &dir)?;
+                all.push(Job {
+                    id: format!("{unit}/store/{}", s.name),
+                    plugin: s.store,
+                    stage: "stores".into(),
+                    params,
+                    dir: dir.clone(),
+                    task: Task::Store {
+                        key: String::new(),
+                        desired: Value::Null,
+                    },
+                    claims: vec![],
+                    input_hash: String::new(),
+                    requested_address_digest: None,
+                    action_digest: String::new(),
+                    auth_digest: String::new(),
+                    decision: "unplanned",
+                    evidence: Value::Null,
+                    dependencies: vec![],
+                    conflicts: vec![],
+                    declaration: Value::Null,
+                });
+            }
+        }
+    }
+    dispatch::grant(e, r, &all, path)
 }

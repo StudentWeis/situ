@@ -149,6 +149,7 @@ impl Op {
                     digest(&serde_json::to_vec(&s).ok()?)
                 ))
             }
+            Selector::KeyedOrder { .. } => None,
         }
     }
     fn legacy_hash(&self, v: &Option<Value>) -> Option<String> {

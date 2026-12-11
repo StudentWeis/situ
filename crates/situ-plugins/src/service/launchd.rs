@@ -1,6 +1,13 @@
 use super::*;
+use std::{thread, time::Instant};
 
-fn anchor(s: &Service<'_>, p: &V) -> Result<Vec<String>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LoadedState {
+    argv_matches: bool,
+    running: bool,
+}
+
+fn anchor(s: &Service<'_>, p: &V) -> Result<(Vec<String>, Vec<PathBuf>)> {
     let installed = s
         .home
         .join("Library/LaunchAgents")
@@ -46,16 +53,60 @@ fn anchor(s: &Service<'_>, p: &V) -> Result<Vec<String>> {
         .and_then(|v| v.as_string())
         == Some(s.origin);
     ensure!(repo_anchor || key_anchor || env_anchor, "E_SERVICE_ANCHOR");
-    Ok(args)
+    let log_paths = ["StandardOutPath", "StandardErrorPath"]
+        .into_iter()
+        .filter_map(|key| dict.get(key).and_then(|v| v.as_string()))
+        .filter(|p| !p.is_empty() && !p.contains('\0'))
+        .map(PathBuf::from)
+        .collect();
+    Ok((args, log_paths))
 }
+
+fn ensure_log_dirs(home: &Path, log_paths: &[PathBuf]) -> Result<()> {
+    for log_path in log_paths {
+        let Some(parent) = log_path.parent() else {
+            continue;
+        };
+        if !parent.is_absolute() {
+            continue;
+        }
+        let resolved = situ_pal::entry(parent).context("E_SERVICE_DISPATCH")?;
+        if resolved.starts_with(home) && resolved != home {
+            fs::create_dir_all(&resolved).context("E_SERVICE_DISPATCH")?;
+        }
+    }
+    Ok(())
+}
+
 fn ctl(args: &[&str]) -> Result<Output> {
     let mut c = Command::new("/bin/launchctl");
     c.args(args).env("LC_ALL", "C");
     run(c, 15000)
 }
-/// Returns `None` if not loaded, `Some(true)` if loaded from `s.path` with matching `argv`,
-/// or `Some(false)` if loaded from `s.path` with stale `argv` (needs reload).
-fn loaded(s: &Service<'_>, target: &str, argv: &[String]) -> Result<Option<bool>> {
+
+fn parse_loaded_state(body: &str, expected_path: &str, argv: &[String]) -> Result<LoadedState> {
+    let path = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("\tpath = "))
+        .collect::<Vec<_>>();
+    ensure!(path == [expected_path], "E_SERVICE_ANCHOR");
+    let args = body
+        .split_once("\n\targuments = {\n")
+        .and_then(|(_, v)| v.split_once("\n\t}"))
+        .context("E_SERVICE_ANCHOR")?
+        .0
+        .lines()
+        .map(|l| l.strip_prefix("\t\t").context("E_SERVICE_ANCHOR"))
+        .collect::<Result<Vec<_>>>()?;
+    let running = body.lines().any(|l| l.trim() == "state = running");
+    Ok(LoadedState {
+        argv_matches: args == argv,
+        running,
+    })
+}
+
+/// Returns `None` if not loaded, or `Some(LoadedState)` when loaded from `s.path`.
+fn loaded(s: &Service<'_>, target: &str, argv: &[String]) -> Result<Option<LoadedState>> {
     let o = ctl(&["print", target])?;
     if !o.status.success() {
         let msg = std::str::from_utf8(&o.stderr)?;
@@ -66,58 +117,80 @@ fn loaded(s: &Service<'_>, target: &str, argv: &[String]) -> Result<Option<bool>
         return Ok(None);
     }
     let body = std::str::from_utf8(&o.stdout)?;
-    let path = body
-        .lines()
-        .filter_map(|l| l.strip_prefix("\tpath = "))
-        .collect::<Vec<_>>();
-    ensure!(
-        path == [s.path.to_str().context("E_SERVICE_ANCHOR")?],
-        "E_SERVICE_ANCHOR"
-    );
-    let args = body
-        .split_once("\n\targuments = {\n")
-        .and_then(|(_, v)| v.split_once("\n\t}"))
-        .context("E_SERVICE_ANCHOR")?
-        .0
-        .lines()
-        .map(|l| l.strip_prefix("\t\t").context("E_SERVICE_ANCHOR"))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Some(args == argv))
+    let expected = s.path.to_str().context("E_SERVICE_ANCHOR")?;
+    Ok(Some(parse_loaded_state(body, expected, argv)?))
 }
+
+fn bootstrap(domain: &str, path: &str) -> Result<()> {
+    for attempt in 0..2 {
+        let o = ctl(&["bootstrap", domain, path])?;
+        if o.status.success() {
+            return Ok(());
+        }
+        let stderr = std::str::from_utf8(&o.stderr).unwrap_or("");
+        if attempt == 0 && stderr.to_ascii_lowercase().contains("already") {
+            thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        bail!("E_SERVICE_DISPATCH");
+    }
+    bail!("E_SERVICE_DISPATCH")
+}
+
 pub(super) fn dispatch(s: &Service<'_>, m: &str, r: &V) -> Result<V> {
     let p = &r["params"];
-    let args = anchor(s, p)?;
+    let ensure_running = p
+        .get("ensure_running")
+        .and_then(V::as_bool)
+        .unwrap_or(false);
+    let (args, log_paths) = anchor(s, p)?;
     let domain = format!("gui/{}", rustix::process::getuid().as_raw());
     let target = format!("{domain}/{}", s.name);
     let state = loaded(s, &target, &args)?;
+    let converged = |st: Option<LoadedState>| matches!(st, Some(st) if st.argv_matches && (!ensure_running || st.running));
     let input_changed =
         r["input_changed"].as_bool().unwrap_or(false) && r["last_input_hash"].is_string();
     if m == "inspect" {
-        let converged = matches!(state, Some(true)) && !input_changed;
-        return Ok(status(if converged { "ok" } else { "pending" }));
+        return Ok(status(if converged(state) && !input_changed {
+            "ok"
+        } else {
+            "pending"
+        }));
     }
     if m == "cleanup" {
         if state.is_none() {
             return Ok(receipt(true));
         }
-        ensure!(anchor(s, p)? == args, "E_SERVICE_ANCHOR");
+        ensure!(anchor(s, p)?.0 == args, "E_SERVICE_ANCHOR");
         let path = s.path.to_str().context("E_SERVICE_ANCHOR")?;
         let o = ctl(&["bootout", &domain, path])?;
         ensure!(o.status.success(), "E_SERVICE_DISPATCH");
         return Ok(receipt(loaded(s, &target, &args)?.is_none()));
     }
-    if matches!(state, Some(true)) && !input_changed {
+    if converged(state) && !input_changed {
         return Ok(receipt(true));
     }
-    ensure!(anchor(s, p)? == args, "E_SERVICE_ANCHOR");
+    ensure!(anchor(s, p)?.0 == args, "E_SERVICE_ANCHOR");
     let path = s.path.to_str().context("E_SERVICE_ANCHOR")?;
     if state.is_some() {
         let out = ctl(&["bootout", &domain, path])?;
         ensure!(out.status.success(), "E_SERVICE_DISPATCH");
     }
-    let o = ctl(&["bootstrap", &domain, path])?;
-    ensure!(o.status.success(), "E_SERVICE_DISPATCH");
-    Ok(receipt(matches!(loaded(s, &target, &args)?, Some(true))))
+    ensure_log_dirs(&s.home, &log_paths)?;
+    bootstrap(&domain, path)?;
+    if ensure_running {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if converged(loaded(s, &target, &args)?) {
+                return Ok(receipt(true));
+            }
+            if Instant::now() >= deadline {
+                return Ok(receipt(false));
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    }
+    Ok(receipt(converged(loaded(s, &target, &args)?)))
 }
 
 #[cfg(test)]
@@ -195,5 +268,60 @@ mod tests {
         );
         plist::Value::Dictionary(plist).to_file_xml(&path).unwrap();
         assert!(anchor(&s, &req["params"]).is_ok());
+    }
+
+    #[test]
+    fn parse_loaded_state_tracks_running_status_and_argv() {
+        let path = "/Users/demo/Library/LaunchAgents/demo.plist";
+        let running_body = format!(
+            "gui/501/demo = {{\n\tstate = running\n\tpath = {path}\n\targuments = {{\n\t\t/usr/bin/true\n\t\t--watch\n\t}}\n}}"
+        );
+        let argv = vec!["/usr/bin/true".to_owned(), "--watch".to_owned()];
+        assert_eq!(
+            parse_loaded_state(&running_body, path, &argv).unwrap(),
+            LoadedState {
+                argv_matches: true,
+                running: true,
+            }
+        );
+
+        let waiting_body = running_body.replace("state = running", "state = waiting");
+        assert_eq!(
+            parse_loaded_state(&waiting_body, path, &argv).unwrap(),
+            LoadedState {
+                argv_matches: true,
+                running: false,
+            }
+        );
+
+        let stale_argv = vec!["/usr/bin/true".to_owned(), "--old".to_owned()];
+        assert_eq!(
+            parse_loaded_state(&running_body, path, &stale_argv).unwrap(),
+            LoadedState {
+                argv_matches: false,
+                running: true,
+            }
+        );
+
+        assert_eq!(
+            parse_loaded_state(&running_body, "/other/demo.plist", &argv)
+                .unwrap_err()
+                .to_string(),
+            "E_SERVICE_ANCHOR"
+        );
+    }
+
+    #[test]
+    fn ensure_log_dirs_creates_only_parents_inside_home() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let root = sandbox.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let outside = root.join("outside");
+        fs::create_dir(&home).unwrap();
+        let inside_log = home.join("Library/Logs/app/agent.log");
+        let outside_log = outside.join("nested/agent.log");
+        ensure_log_dirs(&home, &[inside_log.clone(), outside_log.clone()]).unwrap();
+        assert!(inside_log.parent().unwrap().is_dir());
+        assert!(!outside_log.parent().unwrap().exists());
     }
 }

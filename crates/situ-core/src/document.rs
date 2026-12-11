@@ -27,11 +27,18 @@ pub enum Selector {
         id: String,
         field: Vec<String>,
     },
+    KeyedOrder {
+        path: Vec<String>,
+        key: String,
+    },
 }
 impl Selector {
     pub fn path(&self) -> Option<&[String]> {
         match self {
-            Self::Field(p) | Self::Member { path: p, .. } | Self::Keyed { path: p, .. } => Some(p),
+            Self::Field(p)
+            | Self::Member { path: p, .. }
+            | Self::Keyed { path: p, .. }
+            | Self::KeyedOrder { path: p, .. } => Some(p),
             Self::Block { .. } => None,
         }
     }
@@ -59,6 +66,19 @@ impl Selector {
                     field: g,
                 },
             ) if a == b => k != l || (x == y && (f.starts_with(g) || g.starts_with(f))),
+            (
+                Self::KeyedOrder { path: a, key: k },
+                Self::Keyed {
+                    path: b, key: l, ..
+                },
+            )
+            | (
+                Self::Keyed {
+                    path: a, key: k, ..
+                },
+                Self::KeyedOrder { path: b, key: l },
+            ) if a == b => k != l,
+            (Self::KeyedOrder { path: a, .. }, Self::KeyedOrder { path: b, .. }) if a == b => true,
             _ => match (self.path(), other.path()) {
                 (Some(a), Some(b)) => a.starts_with(b) || b.starts_with(a),
                 _ => true,
@@ -256,7 +276,7 @@ pub fn edit(
         None => None,
         Some(p) => p.as_object().context("object parent")?.get(key).cloned(),
     };
-    let (old, index, exists) = project(sel, old.as_ref())?;
+    let (old, index, exists) = project(sel, old.as_ref(), identity)?;
     let Some(next) = change.filter(|v| *v != &old) else {
         return Ok((old, source.into(), exists));
     };
@@ -307,6 +327,20 @@ pub fn edit(
                     row.remove();
                 }
             }
+            Selector::KeyedOrder { key: id, .. } => {
+                let a = obj.array_value_or_create(key).context("array")?;
+                let declared = identity
+                    .and_then(Value::as_array)
+                    .context("declared order")?;
+                a.sort_elements().by_key(|el| {
+                    el.as_object()
+                        .and_then(|o| o.get(id))
+                        .and_then(|p| p.value())
+                        .and_then(|v| serde_json::from_str::<Value>(&v.to_string()).ok())
+                        .and_then(|v| declared.iter().position(|d| d == &v))
+                        .unwrap_or(usize::MAX)
+                });
+            }
             _ => bail!("selector"),
         }
         cst.to_string()
@@ -344,16 +378,53 @@ pub fn edit(
     Ok((old, format!("{bom}{out}"), exists))
 }
 
-fn project(sel: &Selector, value: Option<&Value>) -> Result<(Option<Value>, Option<usize>, bool)> {
+fn project(
+    sel: &Selector,
+    value: Option<&Value>,
+    identity: Option<&Value>,
+) -> Result<(Option<Value>, Option<usize>, bool)> {
     let a = match sel {
         Selector::Field(_) => return Ok((value.cloned(), None, value.is_some())),
-        Selector::Member { .. } | Selector::Keyed { .. } => value
+        Selector::Member { .. } | Selector::Keyed { .. } | Selector::KeyedOrder { .. } => value
             .map(|v| v.as_array().context("expected array"))
             .transpose()?
             .map(Vec::as_slice)
             .unwrap_or_default(),
         _ => bail!("selector"),
     };
+    if let Selector::KeyedOrder { key, .. } = sel {
+        let declared = identity
+            .and_then(Value::as_array)
+            .context("declared order")?;
+        let mut ids = BTreeSet::new();
+        let mut present = Vec::new();
+        let mut saw_undeclared = false;
+        let mut prefix = true;
+        for item in a {
+            let k = item
+                .get(key)
+                .filter(|v| v.is_string() || v.is_boolean() || v.is_number())
+                .context("missing match key")?;
+            let h = fingerprint(&Some(k.clone()));
+            ensure!(ids.insert(h), "duplicate match key");
+            if declared.iter().any(|d| d == k) {
+                if saw_undeclared {
+                    prefix = false;
+                }
+                present.push(k.clone());
+            } else {
+                saw_undeclared = true;
+            }
+        }
+        if present.is_empty() {
+            return Ok((None, None, false));
+        }
+        return Ok((
+            Some(serde_json::json!({"order": present, "prefix": prefix})),
+            None,
+            true,
+        ));
+    }
     let mut result = (None, None, false);
     let mut ids = BTreeSet::new();
     for (i, item) in a.iter().enumerate() {
@@ -455,6 +526,70 @@ fn toml_change(
         } else {
             a.remove(index.context("member")?);
         }
+        return Ok(());
+    }
+    if let Selector::KeyedOrder { key, .. } = s {
+        let declared = identity
+            .and_then(Value::as_array)
+            .context("declared order")?;
+        let rank_of = |val: Option<Value>| -> usize {
+            val.and_then(|v| declared.iter().position(|d| d == &v))
+                .unwrap_or(usize::MAX)
+        };
+        if let Some(a) = item.as_array_mut() {
+            let mut entries: Vec<(usize, usize, toml_edit::Value)> = a
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(idx, val)| {
+                    let key_val = val
+                        .as_inline_table()
+                        .and_then(|tbl| tbl.get(key))
+                        .and_then(|kv| toml::from_str::<toml::Table>(&format!("k = {kv}")).ok())
+                        .and_then(|tbl| serde_json::to_value(&tbl["k"]).ok());
+                    (rank_of(key_val), idx, val)
+                })
+                .collect();
+            entries.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+            let trailing = a.trailing().clone();
+            let trailing_comma = a.trailing_comma();
+            let decor = a.decor().clone();
+            let mut next = toml_edit::Array::new();
+            for (_, _, val) in entries {
+                next.push_formatted(val);
+            }
+            next.set_trailing(trailing);
+            next.set_trailing_comma(trailing_comma);
+            *next.decor_mut() = decor;
+            *a = next;
+            return Ok(());
+        }
+        let a = item.as_array_of_tables_mut().context("array of tables")?;
+        let mut positions: Vec<Option<isize>> = a.iter().map(toml_edit::Table::position).collect();
+        positions.sort_by_key(|p| p.unwrap_or(isize::MAX));
+        let mut entries: Vec<(usize, usize, toml_edit::Table)> = a
+            .iter()
+            .cloned()
+            .enumerate()
+            .map(|(idx, tbl)| {
+                let key_val = tbl
+                    .get(key)
+                    .and_then(toml_edit::Item::as_value)
+                    .and_then(|kv| toml::from_str::<toml::Table>(&format!("k = {kv}")).ok())
+                    .and_then(|tbl| serde_json::to_value(&tbl["k"]).ok());
+                (rank_of(key_val), idx, tbl)
+            })
+            .collect();
+        entries.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+        let mut next = toml_edit::ArrayOfTables::new();
+        for (slot, ((_, _, mut tbl), pos)) in entries.into_iter().zip(positions).enumerate() {
+            tbl.set_position(pos);
+            if slot > 0 && tbl.decor().prefix().and_then(|s| s.as_str()) == Some("") {
+                tbl.decor_mut().set_prefix("\n");
+            }
+            next.push(tbl);
+        }
+        *a = next;
         return Ok(());
     }
     let Selector::Keyed { key, field, .. } = s else {

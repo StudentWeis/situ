@@ -424,7 +424,7 @@ fn preview_args(cli: &Cli, v: &Value, atom: Option<&str>, cmd: &[&str]) -> Vec<S
         | Command::PullDiff { units, .. }
         | Command::Watch { units, .. }
         | Command::Adopt { units, .. }
-        | Command::Sync { units }
+        | Command::Sync { units, .. }
         | Command::Health { units } => units,
         _ => &[],
     };
@@ -495,6 +495,13 @@ fn remedies(cli: &Cli, v: &Value, sources: Option<&mut Sources>) -> Vec<Value> {
                     tail.push("--prefer-local");
                 }
                 add("refresh-pull-plan", cli.only.as_deref(), &tail);
+            }
+            Command::Sync { .. } => {
+                add(
+                    "refresh-sync-plan",
+                    cli.only.as_deref(),
+                    &["sync", "--plan"],
+                );
             }
             _ => {}
         },
@@ -585,10 +592,17 @@ fn approval(cli: &Cli, out: &Value, status: u8) -> Option<Value> {
     let d = field(out, "plan_digest")?;
     let (cmd, units, drift) = match &cli.command {
         Command::Plan { units, .. } => ("apply", units, false),
+        Command::Sync {
+            plan: true, units, ..
+        } => ("sync", units, false),
         Command::PullDiff {
             units, only_drift, ..
         } => ("pull", units, *only_drift),
-        Command::Watch { units, .. } => ("pull", units, true),
+        Command::Watch {
+            units,
+            pull_drift: false,
+            ..
+        } => ("pull", units, true),
         _ => return None,
     };
     let mut tail = vec![cmd];
@@ -736,7 +750,38 @@ fn collect(
         }
         items.push(v);
     };
+    let pull_atoms = out
+        .pointer("/pull/atoms")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let pulled_file = |target: Option<&str>| -> bool {
+        target.is_some_and(|t| {
+            pull_atoms.iter().any(|a| {
+                a["action"] == "pull"
+                    && a.get("target").and_then(Value::as_str) == Some(t)
+                    && a.get("atom").is_none()
+            })
+        })
+    };
+    let pulled_shared = |target: &str, atom: &str| -> bool {
+        pull_atoms.iter().any(|a| {
+            a["action"] == "pull"
+                && a.get("target").and_then(Value::as_str) == Some(target)
+                && a.get("atom").and_then(Value::as_str) == Some(atom)
+        })
+    };
+    let pulled_live = |id: Option<&str>| -> bool {
+        id.is_some_and(|id| {
+            pull_atoms
+                .iter()
+                .any(|a| a["action"] == "pull" && a.get("id").and_then(Value::as_str) == Some(id))
+        })
+    };
     for v in list(out, "files") {
+        if field(v, "action") == Some("E_LOCAL_DRIFT") && pulled_file(field(v, "target")) {
+            continue;
+        }
         push(pick(
             v,
             &[
@@ -761,7 +806,10 @@ fn collect(
     }
     if let Some(groups) = out["shared"].as_object() {
         for (p, g) in groups {
-            for (_, op) in g["atoms"].as_object().into_iter().flatten() {
+            for (atom_key, op) in g["atoms"].as_object().into_iter().flatten() {
+                if field(op, "action") == Some("E_LOCAL_DRIFT") && pulled_shared(p, atom_key) {
+                    continue;
+                }
                 let mut item = pick(
                     op,
                     &[
@@ -786,6 +834,12 @@ fn collect(
     let live = &out["live"];
     for key in ["jobs", "removals"] {
         for j in list(live, key) {
+            if key == "jobs"
+                && field(j, "decision") == Some("E_LOCAL_DRIFT")
+                && pulled_live(field(j, "id"))
+            {
+                continue;
+            }
             let mut item = pick(
                 j,
                 &[
@@ -887,7 +941,14 @@ pub(crate) fn report(cli: &Cli, mut output: Value, status: u8) -> Value {
     let mut unchanged = 0;
     collect(
         &output,
-        if matches!(cli.command, Command::Pull { .. }) {
+        if matches!(
+            cli.command,
+            Command::Pull { .. }
+                | Command::Watch {
+                    pull_drift: true,
+                    ..
+                }
+        ) {
             "pull"
         } else {
             "apply"

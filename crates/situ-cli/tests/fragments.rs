@@ -315,3 +315,212 @@ email='new@example.com'
     assert!(updated.contains("\temail = new@example.com"));
     assert!(situ_pal::is_private(&gitcfg).unwrap());
 }
+
+#[test]
+fn lock_strategy_create_creates_lock_only_on_write_and_respects_contention() {
+    let s = Site::new();
+    let lock_path = s.home.join("nested/app.lock");
+    s.unit(
+        r#"[[resources]]
+type='patch'
+direction='two_way'
+format='json'
+target='${home}/settings'
+lock_strategy={file='${home}/nested/app.lock', create=true}
+[resources.set]
+enabled = true
+"#,
+    );
+    fs::write(s.doc(), r#"{"extra": 1}"#).unwrap();
+
+    // Read-only plan must not create the missing lock file.
+    s.run(&["--json", "plan"], 0);
+    assert!(!lock_path.exists());
+
+    // Apply creates and locks the file, then applies the patch.
+    s.run(&["--json", "apply"], 0);
+    assert!(lock_path.is_file());
+    assert_eq!(
+        serde_json::from_str::<Value>(&s.text()).unwrap(),
+        json!({"extra": 1, "enabled": true})
+    );
+
+    // An exclusive lock held by another writer blocks apply without modifying the target.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    held.try_lock().unwrap();
+    s.unit(
+        r#"[[resources]]
+type='patch'
+direction='two_way'
+format='json'
+target='${home}/settings'
+lock_strategy={file='${home}/nested/app.lock', create=true}
+[resources.set]
+enabled = false
+"#,
+    );
+    let busy = s.run(&["--json", "apply"], 3);
+    assert_eq!(busy["code"], "E_SHARED_LOCK_BUSY");
+    assert_eq!(
+        serde_json::from_str::<Value>(&s.text()).unwrap(),
+        json!({"extra": 1, "enabled": true})
+    );
+    drop(held);
+    s.run(&["--json", "apply"], 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&s.text()).unwrap(),
+        json!({"extra": 1, "enabled": false})
+    );
+}
+
+#[test]
+fn merge_by_declared_first_orders_managed_entries_preserves_extra_and_pulls_fields() {
+    let s = Site::new();
+    s.patch(
+        "jsonc",
+        r#"[[resources.lists]]
+path=['providers']
+mode='merge_by'
+match_key='id'
+order='declared_first'
+values=[
+  {id='codex', enabled=true},
+  {id='copilot', enabled=true},
+]
+"#,
+    );
+    fs::write(
+        s.doc(),
+        "{\n  \"providers\": [\n    {\"id\": \"local-extra\", \"token\": \"keep\"},\n    {\"id\": \"copilot\", \"enabled\": true, \"cookie\": \"x\"},\n    {\"id\": \"codex\", \"enabled\": true}\n  ]\n}\n",
+    )
+    .unwrap();
+
+    // First apply on an out-of-order existing array requires explicit resolution.
+    s.run(&["--json", "plan"], 3);
+    s.run(&["--json", "apply", "--prefer-repo"], 0);
+    let doc: Value = serde_json::from_str(&s.text()).unwrap();
+    let ids: Vec<&str> = doc["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["codex", "copilot", "local-extra"]);
+    assert_eq!(doc["providers"][1]["cookie"], "x");
+    assert_eq!(doc["providers"][2]["token"], "keep");
+    s.run(&["--json", "status"], 0);
+
+    // Appending an undeclared local provider does not trigger order drift.
+    let mut updated = doc.clone();
+    updated["providers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "another-local", "enabled": false}));
+    fs::write(s.doc(), serde_json::to_string_pretty(&updated).unwrap()).unwrap();
+    s.run(&["--json", "status"], 0);
+
+    // Adding a new declared provider inserts it in declared order before undeclared items.
+    s.patch(
+        "jsonc",
+        r#"[[resources.lists]]
+path=['providers']
+mode='merge_by'
+match_key='id'
+order='declared_first'
+values=[
+  {id='codex', enabled=true},
+  {id='antigravity', enabled=true},
+  {id='copilot', enabled=true},
+]
+"#,
+    );
+    s.run(&["--json", "apply"], 0);
+    let after_add: Value = serde_json::from_str(&s.text()).unwrap();
+    let ids: Vec<&str> = after_add["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "codex",
+            "antigravity",
+            "copilot",
+            "local-extra",
+            "another-local"
+        ]
+    );
+
+    // Pulling a local field edit updates only that field cleanly.
+    let mut edited = after_add.clone();
+    edited["providers"][0]["enabled"] = json!(false);
+    fs::write(s.doc(), serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+    s.run(&["--json", "pull", "u", "--only-drift"], 0);
+    assert!(
+        fs::read_to_string(s.repo.join("u/unit.toml"))
+            .unwrap()
+            .contains("id='codex', enabled=false")
+    );
+    s.run(&["--json", "status"], 0);
+
+    // Reordering managed entries locally triggers local drift rather than silent overwrite.
+    let mut swapped = edited.clone();
+    swapped["providers"].as_array_mut().unwrap().swap(0, 1);
+    fs::write(s.doc(), serde_json::to_string_pretty(&swapped).unwrap()).unwrap();
+    s.run(&["--json", "plan"], 3);
+    s.run(&["--json", "apply", "--prefer-repo"], 0);
+    let restored: Value = serde_json::from_str(&s.text()).unwrap();
+    let ids: Vec<&str> = restored["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "codex",
+            "antigravity",
+            "copilot",
+            "local-extra",
+            "another-local"
+        ]
+    );
+}
+
+#[test]
+fn merge_by_declared_first_orders_toml_array_of_tables_preserving_extra() {
+    let s = Site::new();
+    s.patch(
+        "toml",
+        r#"[[resources.lists]]
+path=['tasks']
+mode='merge_by'
+match_key='id'
+order='declared_first'
+values=[{id='first', enabled=true}, {id='second', enabled=false}]
+"#,
+    );
+    fs::write(
+        s.doc(),
+        "[[tasks]]\nid = 'extra'\nnote = 'keep'\n\n[[tasks]]\nid = 'second'\nenabled = false\n",
+    )
+    .unwrap();
+    s.run(&["--json", "apply", "--prefer-repo"], 0);
+    let parsed: toml::Table = toml::from_str(&s.text()).unwrap();
+    let ids: Vec<&str> = parsed["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["first", "second", "extra"]);
+    assert_eq!(parsed["tasks"][2]["note"].as_str(), Some("keep"));
+    s.run(&["--json", "status"], 0);
+}

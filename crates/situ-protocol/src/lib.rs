@@ -77,6 +77,9 @@ pub struct Capabilities {
     /// When true, the host may group multiple keys into one `read_batch` / `apply_batch` call.
     #[serde(default)]
     pub batch: bool,
+    /// When true, the host may call `discover` during pull to find undeclared local keys.
+    #[serde(default)]
+    pub discover: bool,
     pub stage: Stage,
     pub concurrency: Concurrency,
 }
@@ -154,6 +157,18 @@ pub struct WriteIntent {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ApplyBatchRequest {
     pub items: Vec<WriteIntent>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DiscoverRequest {
+    #[serde(default)]
+    pub declared_keys: Vec<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DiscoveredItem {
+    pub key: String,
+    pub value: TypedValue,
+    #[serde(default)]
+    pub activation: Activation,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
@@ -253,6 +268,11 @@ pub trait Store {
         items: &[WriteIntent],
     ) -> Result<Batch<WriteResult>, Self::Error>;
     fn watch_targets(&self, params: &Value) -> Result<Vec<Value>, Self::Error>;
+    fn discover(
+        &self,
+        params: &Value,
+        declared_keys: &[String],
+    ) -> Result<Batch<DiscoveredItem>, Self::Error>;
 }
 pub trait Effector {
     type Error;
@@ -274,6 +294,8 @@ pub fn schema() -> Value {
         "read_response": schemars::schema_for!(Batch<Observation>),
         "apply_batch_request": schemars::schema_for!(ApplyBatchRequest),
         "apply_batch_response": schemars::schema_for!(Batch<WriteResult>),
+        "discover_request": schemars::schema_for!(DiscoverRequest),
+        "discover_response": schemars::schema_for!(Batch<DiscoveredItem>),
         "inspect_request": schemars::schema_for!(InspectRequest),
         "inspect_response": schemars::schema_for!(InspectResponse),
         "apply_response": schemars::schema_for!(ApplyResponse),

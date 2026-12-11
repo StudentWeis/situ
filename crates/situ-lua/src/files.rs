@@ -499,5 +499,50 @@ pub(crate) fn writes(lua: &Lua, t: &Table, ctx: &Context<'_>) -> mlua::Result<()
             }
         })?,
     )?;
+    let g = Guard {
+        claims: ctx.claims.clone(),
+        roots: ctx.isolated_roots.clone(),
+    };
+    t.set(
+        "with_lock",
+        lua.create_function(
+            move |_,
+                  (p, second, third): (String, mlua::Value, Option<mlua::Function>)|
+                  -> mlua::Result<mlua::MultiValue> {
+                let (create, func) = match third {
+                    Some(func) => {
+                        let opts = second
+                            .as_table()
+                            .ok_or_else(|| error("with_lock options must be a table"))?;
+                        let mut create = false;
+                        for pair in opts.pairs::<String, mlua::Value>() {
+                            let (k, v) = pair?;
+                            match k.as_str() {
+                                "create" => {
+                                    create = v
+                                        .as_boolean()
+                                        .ok_or_else(|| error("with_lock.create must be boolean"))?;
+                                }
+                                _ => {
+                                    return Err(error(format!("unknown with_lock option: {k}")));
+                                }
+                            }
+                        }
+                        (create, func)
+                    }
+                    None => {
+                        let func = second
+                            .as_function()
+                            .cloned()
+                            .ok_or_else(|| error("with_lock requires a callback function"))?;
+                        (false, func)
+                    }
+                };
+                let e = g.at(&p, Some(ClaimKind::File)).map_err(error)?;
+                let _lock = situ_pal::acquire_lock(&e.path, create).map_err(error)?;
+                func.call::<mlua::MultiValue>(())
+            },
+        )?,
+    )?;
     Ok(())
 }

@@ -44,6 +44,9 @@ fn disk<T>(v: io::Result<T>, p: &Path) -> R<T> {
             ("E_TARGET_HARDLINK", 3),
             ("E_TARGET_TYPE", 3),
             ("E_OWNER_CONFLICT", 3),
+            ("E_SHARED_LOCK_REQUIRED", 3),
+            ("E_SHARED_LOCK_BUSY", 3),
+            ("E_SHARED_LOCK_CHANGED", 3),
             ("E_WIN_SYMLINK_PRIVILEGE", 3),
             ("E_TARGET_LOCKED", 1),
             ("E_TARGET_ACL", 1),
@@ -1078,7 +1081,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         cmd,
         Command::Apply { .. }
             | Command::Pull { .. }
-            | Command::Sync { .. }
+            | Command::Sync { plan: false, .. }
             | Command::Feature { .. }
             | Command::Profile {
                 operation: super::ProfileOp::Set { .. } | super::ProfileOp::Clear
@@ -1269,7 +1272,7 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
                 0,
             ));
         }
-        Command::Sync { units }
+        Command::Sync { units, .. }
         | Command::Plan { units, .. }
         | Command::Status { units }
         | Command::Apply { units, .. }
@@ -1381,7 +1384,13 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         &groups,
         &live
     ]);
-    if let Command::Sync { units } = cmd {
+    if let Command::Sync {
+        plan,
+        diff,
+        expect_plan,
+        units,
+    } = cmd
+    {
         let (up, status) = reverse::run(
             &env,
             &root,
@@ -1393,18 +1402,48 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
             false,
             false,
             None,
-            false,
+            *diff,
         )?;
+        let sync_plan = digest(
+            json!(["sync", &key, &up["plan_digest"]])
+                .to_string()
+                .as_bytes(),
+        );
+        let forward_blocked = live.sync_blocked(&up) || control::sync_blocked(&rows, &groups, &up);
+        let mut preview = json!({
+            "plan_digest": sync_plan,
+            "files": rows,
+            "shared": groups,
+            "live": live,
+            "pull": up,
+            "worktree_mismatch": mismatch,
+        });
+        if *diff {
+            let mut diffs: Vec<Value> = rows.iter().filter_map(Row::diff_entry).collect();
+            diffs.extend(groups.diffs()?);
+            if let Some(up_diffs) = preview["pull"]["diffs"].as_array() {
+                diffs.extend(up_diffs.iter().cloned());
+            }
+            preview["diffs"] = json!(diffs);
+        }
+        if *plan {
+            let code = if status != 0 || forward_blocked {
+                if status == 1 { 1 } else { 3 }
+            } else {
+                0
+            };
+            return Ok((preview, code));
+        }
         if status != 0 {
-            return Ok((up, status));
+            return Ok((preview["pull"].take(), status));
         }
-        if live.sync_blocked(&up) || control::sync_blocked(&rows, &groups, &up) {
-            return Ok((
-                json!({"files":rows,"shared":groups,"live":live,"pull":up}),
-                3,
-            ));
+        if forward_blocked {
+            return Ok((preview, 3));
         }
-        let expected = up["plan_digest"]
+        if expect_plan.as_deref().is_some_and(|e| e != sync_plan) {
+            return Err(err("E_PLAN_CHANGED", &env.repo));
+        }
+        let expected = preview["pull"]["plan_digest"]
             .as_str()
             .ok_or_else(|| err("E_PLAN", &env.repo))?;
         let (pulled, status) = reverse::run(
@@ -1433,11 +1472,12 @@ fn run_inner(cli: &Cli, cmd: &Command, already_locked: bool) -> R<(Value, u8)> {
         );
         return match result {
             Ok((applied, code)) => Ok((
-                json!({"pull":pulled,"apply":applied}),
+                json!({"plan_digest":sync_plan,"pull":pulled,"apply":applied}),
                 if code == 0 { 0 } else { 1 },
             )),
             Err(Diagnostic(code, file, _, io_kind)) => {
-                let mut out = json!({"pull":pulled,"code":code,"file":file});
+                let mut out =
+                    json!({"plan_digest":sync_plan,"pull":pulled,"code":code,"file":file});
                 if let Some(k) = io_kind {
                     out["io_kind"] = json!(k);
                 }

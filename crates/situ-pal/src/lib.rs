@@ -467,6 +467,96 @@ pub fn is_private(path: &Path) -> io::Result<bool> {
 #[cfg(windows)]
 pub use windows::is_private;
 
+/// Returns true if `path` exists as a regular, non-linked file owned by the current user.
+pub fn is_owned_lock_file(path: &Path) -> io::Result<bool> {
+    let m = fs::symlink_metadata(path)?;
+    if !m.is_file() || is_link_metadata(&m) {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.uid() != rustix::process::geteuid().as_raw() {
+            return Ok(false);
+        }
+    }
+    Ok(file_identity(path)?.1 == 1)
+}
+
+/// Open and acquire an exclusive non-blocking cooperative lock on `path`.
+/// Never follows a final symlink; verifies regular single-link identity and ownership.
+pub fn acquire_lock(path: &Path, create: bool) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        use std::os::unix::fs::MetadataExt;
+        let mut flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        if create {
+            flags |= OFlags::CREATE;
+        }
+        let fd = open(path, flags, Mode::RUSR | Mode::WUSR).map_err(|e| {
+            let io_err: io::Error = e.into();
+            if io_err.kind() == io::ErrorKind::NotFound {
+                io::Error::other("E_SHARED_LOCK_REQUIRED")
+            } else if io_err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+                io::Error::other("E_TARGET_TYPE")
+            } else {
+                io_err
+            }
+        })?;
+        let file = fs::File::from(fd);
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other("E_TARGET_TYPE"));
+        }
+        if meta.nlink() != 1 {
+            return Err(io::Error::other("E_TARGET_HARDLINK"));
+        }
+        if meta.uid() != rustix::process::geteuid().as_raw() {
+            return Err(io::Error::other("E_TARGET_ACL"));
+        }
+        file.try_lock()
+            .map_err(|_| io::Error::other("E_SHARED_LOCK_BUSY"))?;
+        let expected = ((meta.dev() as u64, meta.ino() as u128), 1);
+        if entry(path)? != path || file_identity(path)? != expected {
+            return Err(io::Error::other("E_SHARED_LOCK_CHANGED"));
+        }
+        Ok(file)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match fs::symlink_metadata(path) {
+            Ok(m) => {
+                if !m.is_file() || is_link_metadata(&m) {
+                    return Err(io::Error::other("E_TARGET_TYPE"));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !create => {
+                return Err(io::Error::other("E_SHARED_LOCK_REQUIRED"));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .custom_flags(winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let identity = file_identity(path)?;
+        if identity.1 != 1 {
+            return Err(io::Error::other("E_TARGET_HARDLINK"));
+        }
+        file.try_lock()
+            .map_err(|_| io::Error::other("E_SHARED_LOCK_BUSY"))?;
+        if entry(path)? != path || file_identity(path)? != identity {
+            return Err(io::Error::other("E_SHARED_LOCK_CHANGED"));
+        }
+        Ok(file)
+    }
+}
+
 pub fn sync_parent(parent: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {

@@ -21,6 +21,7 @@ impl Meta {
                 let public = match k.as_str() {
                     "name" | "path" => v.as_str().is_some_and(|s| !s.is_empty()),
                     "enabled" if j.plugin == "systemd-user" => v.is_boolean(),
+                    "ensure_running" if j.plugin == "launchd" => v.is_boolean(),
                     "program_arguments" if j.plugin == "launchd" => v
                         .as_array()
                         .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string)),
@@ -267,6 +268,7 @@ pub(in crate::engine) fn abandon_orphan(
         return Err(err("E_OUTCOME_UNKNOWN", &e.repo));
     }
     l.live.stores.remove(id);
+    l.live.retired_store_keys.remove(id);
     l.live.runtime.remove(id);
     l.live.plugin_claims.remove(id);
     l.live.prune_meta.remove(id);
@@ -357,7 +359,16 @@ impl Remove {
         l.live.cleanup_intents.remove(&self.id);
         l.live.cleanup_confirmed.remove(&self.id);
         l.live.prune_meta.remove(&self.id);
-        l.live.stores.remove(&self.id);
+        let removed_store = l.live.stores.remove(&self.id);
+        if self.action == "abandon"
+            && let Some(old) = removed_store
+        {
+            l.live
+                .retired_store_keys
+                .insert(self.id.clone(), old.base.unwrap_or_default());
+        } else {
+            l.live.retired_store_keys.remove(&self.id);
+        }
         l.live.runtime.remove(&self.id);
         l.live.plugin_claims.remove(&self.id);
         save(e, &r.repo_id, l)

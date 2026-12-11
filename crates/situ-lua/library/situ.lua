@@ -59,10 +59,13 @@
 ---@field capabilities table
 ---@field read_batch fun(req:table):table
 ---@field apply_batch fun(req:table):table
+---@field discover (fun(req:table):table)?
 ---@field watch_targets fun(req:table):table[]
 ---@class situ.FileInfo
 ---@field type 'link'|'directory'|'file'|'other'
 ---@field size integer
+---@class situ.LockOptions
+---@field create boolean?
 ---@class situ.FS
 ---@field joinpath fun(...:string):string
 ---@field normalize fun(path:string):string
@@ -84,6 +87,7 @@
 ---@field rm fun(path:string)?
 ---@field mkdtemp fun(parent:string):string
 ---@field rename fun(old:string,new:string)?
+---@field with_lock fun(path:string, opts_or_fn:situ.LockOptions|fun():any, fn?:fun():any):any?
 ---@class situ.Codec
 ---@field encode fun(value:any):string
 ---@field decode fun(text:string):any

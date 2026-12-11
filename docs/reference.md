@@ -58,7 +58,7 @@ Supported `type` values:
 - `file`: Manages a regular file from `source`, inline `content`, or a `template` file, or copies a directory tree using `source_glob` + `target_dir`. Supports `direction` (`one_way` or `two_way`), `on_remove` (`abandon` or `prune`), `private`, `sensitive`, and `backup`.
 - `link`: Manages a symbolic link from `source` to `target`, or a tree of links with `source_glob` + `target_dir`. Set `windows_junction = true` on Windows for directory junctions.
 - `block`: Manages a delimited text block inside a shared file using `marker` and optional comment `prefix` (default `#`). Supports `source`, `content`, `template`, `direction`, `private`, `sensitive`, and `backup`.
-- `patch`: Performs format-preserving key/field edits on `json`, `jsonc`, `toml`, or `ini` files via `set` and `unset`. Supports `if_missing = "create" | "skip"`, `direction`, `private`, `sensitive`, and `backup`. In `ini` patches, top-level keys use `[key]` and sectioned keys use `[section, key]`.
+- `patch`: Performs format-preserving key/field edits on `json`, `jsonc`, `toml`, or `ini` files via `set`, `unset_paths`, `null_paths`, and `lists` (`replace`, `union`, or `merge_by` with `match_key` and optional `order = "preserve" | "declared_first"`). Supports `if_missing = "create" | "skip"`, `lock_strategy = { file = "...", create = false | true }`, `direction`, `private`, `sensitive`, and `backup`. In `ini` patches, top-level keys use `[key]` and sectioned keys use `[section, key]`.
 
 ### Native stores (`[[stores]]`)
 
@@ -68,14 +68,15 @@ Built-in user preference stores batch reads and writes per store location:
 - `dconf`: Uses `params.path` (trailing `/`) and canonical `gvariant` values (`{ type = "gvariant", value = { signature = "...", text = "..." } }`).
 - `win-reg`: Uses `params.path` under `HKCU\...` and typed values (`string`, `reg_expand_sz`, `reg_multi_sz`, `reg_dword`, `reg_qword`, `reg_binary`). An empty value name `""` targets the key's `(Default)` value.
 
-Set `sensitive = true` on a store or resource to redact its hashes and values from plans, diffs, and diagnostics.
+Native TOML scalars, arrays, and plain objects in `[stores.values]` are automatically normalized to matching typed values (`bool`, `int`, `float`, `string`, `array`, `object`); use explicit `{ type = "...", value = ... }` tables for store-specific types such as `data`, `date`, `gvariant`, or `reg_*`. Custom store plugins that implement `discover` (`capabilities.discover = true`) can opt into pulling newly observed local keys into `[stores.values]` by setting `pull_new_keys = "discover"` (abandoned keys retain a tombstone while present locally so they are not re-added automatically). Set `sensitive = true` on a store or resource to redact its hashes and values from plans, diffs, and diagnostics.
 
 ### User services and effectors (`[[effects]]`)
 
-- `launchd`: Manages user agents under `~/Library/LaunchAgents`. The plist must either reference a program file inside the repository or declare `X-Situ-Origin` (or `EnvironmentVariables.SITU_ORIGIN`) matching the unit effect origin.
+- `launchd`: Manages user agents under `~/Library/LaunchAgents`. The plist must either reference a program file inside the repository or declare `X-Situ-Origin` (or `EnvironmentVariables.SITU_ORIGIN`) matching the unit effect origin. Set `params.ensure_running = true` for `KeepAlive` agents to verify `state = running` and wait briefly for convergence after `bootstrap`; parent directories for `StandardOutPath` / `StandardErrorPath` inside `${home}` are created on apply.
 - `systemd-user`: Manages `.service`, `.timer`, `.socket`, and `.path` units under `$XDG_CONFIG_HOME/systemd/user` (or `~/.config/systemd/user`) with `X-Situ-Origin` in `[Unit]`. Set `params.enabled = true | false` to manage `systemctl --user enable` / `disable`.
 - `win-task`: Manages current-user Windows scheduled tasks.
 - `exec`: Runs declared argv commands directly without a shell. Supports `params.check`, `params.apply`, optional `params.cleanup`, `params.env`, `params.cwd`, `params.pending_exit_codes`, and `params.synchronous`.
+- Lua plugins (`lua/<pkg>/init.lua` or `[plugins.<name>]`) receive `situ.fs.with_lock(path, { create = true }, fn)` during write phases for claim-checked cooperative file locking.
 
 ## Variables and escaping
 
@@ -108,8 +109,10 @@ when = { os = ["unix"], arch = ["aarch64", "x86_64"], features = ["work"], not_f
 | `situ apply [--expect-plan <digest>]` | Apply changes atomically; refuses to overwrite local drift unless explicitly resolved with `--prefer-repo`. |
 | `situ pull-diff --only-drift [--diff]` | Preview bidirectional local edits before pulling them back into the repository. |
 | `situ pull --only-drift [--expect-plan <digest>]` | Pull previewed local changes into repository sources or `unit.toml`. |
+| `situ sync --plan [--diff]` | Preview a two-way reconciliation (pull then apply) and print its combined `plan_digest`. |
+| `situ sync [--expect-plan <digest>]` | Reconcile both directions under one state lock, refusing stale plans when `--expect-plan` is given. |
 | `situ profile set\|clear\|show` | Persist or inspect the machine's active profile in the ledger. |
-| `situ watch [--interval-ms <ms>] [--prefer-local]` | Poll managed targets and report drift without modifying files. |
+| `situ watch [--interval-ms <ms>] [--prefer-local] [--pull-drift]` | Poll managed targets and report drift; `--pull-drift` automatically pulls stabilized baselined local-only drift (incompatible with `--prefer-local`). |
 | `situ confirm <id> --outcome <settled\|not_committed> --expect-intent <digest>` | Resolve an interrupted runtime dispatch or cleanup intent after manually verifying host state. |
 | `situ plugin clean [--prune-missing]` | Remove unused cached plugin packages (`--prune-missing` drops ledger registrations for deleted repositories). |
 

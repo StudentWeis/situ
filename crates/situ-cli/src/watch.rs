@@ -66,13 +66,27 @@ fn push_opt(argv: &mut Vec<String>, flag: &str, value: &str) {
     }
 }
 
-/// Polling reads with stat-change fast-path: no watcher database and no repository or target locks.
+fn emit(cli: &Cli, json_events: bool, use_human: bool, event: &Value) -> bool {
+    let mut stdout = io::stdout().lock();
+    let result = if json_events || cli.json {
+        writeln!(stdout, "{event}")
+    } else if use_human {
+        write!(stdout, "{}", human::render(event))
+    } else {
+        writeln!(stdout, "{event:#}")
+    };
+    result.and_then(|()| stdout.flush()).is_ok()
+}
+
+/// Polling reads with stat-change fast-path. Read-only by default; when `pull_drift`
+/// is set, pulls stabilized baselined local-only drift using `--only-drift --expect-plan`.
 pub(super) fn run(
     cli: &Cli,
     units: &[String],
     json_events: bool,
     interval_ms: u64,
     once: bool,
+    pull_drift: bool,
 ) -> ExitCode {
     let request = Command::PullDiff {
         units: units.into(),
@@ -81,6 +95,7 @@ pub(super) fn run(
     };
     let use_human = !json_events && !cli.json && (cli.human || io::stdout().is_terminal());
     let mut prior = None;
+    let mut prior_plan: Option<String> = None;
     let mut emitted = None;
     let mut cached_files: Option<(BTreeSet<PathBuf>, StatStamp, bool)> = None;
     let mut idle_ticks = 0u32;
@@ -101,15 +116,72 @@ pub(super) fn run(
 
         let (event, code) = match engine::run(cli, &request) {
             Ok((mut report, code)) => {
-                if !once && code == 0 {
+                let has_atoms = report["atoms"].as_array().is_some_and(|v| !v.is_empty());
+                if !once && code == 0 && !has_atoms {
                     let (files, all_file_backed) = watched_files(cli, &report);
                     let stamp = stat_paths(&files);
                     cached_files = Some((files, stamp, all_file_backed));
                 } else {
                     cached_files = None;
                 }
+                if pull_drift
+                    && code == 0
+                    && has_atoms
+                    && let Some(plan) = report["plan_digest"].as_str().map(str::to_owned)
+                {
+                    if !once && prior_plan.as_deref() != Some(plan.as_str()) {
+                        prior_plan = Some(plan);
+                        thread::sleep(Duration::from_millis(interval_ms));
+                        continue;
+                    }
+                    let pull_cmd = Command::Pull {
+                        units: units.into(),
+                        only_drift: true,
+                        expect_plan: Some(plan),
+                    };
+                    let (pull_report, pull_code) = match engine::run(cli, &pull_cmd) {
+                        Ok((mut out, c)) => {
+                            if json_events {
+                                out["event"] = json!(if c == 0 {
+                                    "watch_pulled"
+                                } else {
+                                    "watch_blocked"
+                                });
+                            }
+                            (out, c)
+                        }
+                        Err(Diagnostic(err_code, path, status, io_kind)) => {
+                            let mut err_obj =
+                                json!({"event":"watch_blocked","code":err_code,"file":path});
+                            if let Some(kind) = io_kind {
+                                err_obj["io_kind"] = json!(kind);
+                            }
+                            (err_obj, status)
+                        }
+                    };
+                    let pull_event = engine::report(cli, pull_report, pull_code);
+                    prior_plan = None;
+                    prior = None;
+                    if pull_code == 0 {
+                        emitted = None;
+                        if !emit(cli, json_events, use_human, &pull_event) {
+                            return ExitCode::FAILURE;
+                        }
+                    } else if emitted.as_ref() != Some(&pull_event) {
+                        if !emit(cli, json_events, use_human, &pull_event) {
+                            return ExitCode::FAILURE;
+                        }
+                        emitted = Some(pull_event);
+                    }
+                    if once {
+                        return ExitCode::from(pull_code);
+                    }
+                    thread::sleep(Duration::from_millis(interval_ms));
+                    continue;
+                }
+                prior_plan = None;
                 if code == 0
-                    && report["atoms"].as_array().is_some_and(|v| !v.is_empty())
+                    && has_atoms
                     && let Some(plan) = report["plan_digest"].as_str()
                 {
                     let mut argv = vec!["situ".to_owned()];
@@ -150,6 +222,7 @@ pub(super) fn run(
             }
             Err(Diagnostic(code, path, status, io_kind)) => {
                 cached_files = None;
+                prior_plan = None;
                 let mut err_obj = json!({"event":"watch_blocked","code":code,"file":path});
                 if let Some(kind) = io_kind {
                     err_obj["io_kind"] = json!(kind);
@@ -159,15 +232,7 @@ pub(super) fn run(
         };
         let event = engine::report(cli, event, code);
         if (once || prior.as_ref() == Some(&event)) && emitted.as_ref() != Some(&event) {
-            let mut stdout = io::stdout().lock();
-            let result = if json_events || cli.json {
-                writeln!(stdout, "{event}")
-            } else if use_human {
-                write!(stdout, "{}", human::render(&event))
-            } else {
-                writeln!(stdout, "{event:#}")
-            };
-            if result.and_then(|()| stdout.flush()).is_err() {
+            if !emit(cli, json_events, use_human, &event) {
                 return ExitCode::FAILURE;
             }
             emitted = Some(event.clone());

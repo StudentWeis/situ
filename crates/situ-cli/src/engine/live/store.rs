@@ -344,6 +344,7 @@ pub(super) fn commit_batch(jobs: &[&Job], h: &Host<'_>, l: &mut Ledger) -> R<Vec
                 s.base = Some(hash(desired));
                 s.pending_activation = reply["activation"] == "pending_activation";
                 l.live.stores.insert(j.id.clone(), s);
+                l.live.retired_store_keys.remove(&j.id);
                 outcomes.push(Ok(()));
             }
             Some("not_committed") => {
@@ -445,6 +446,7 @@ pub(super) fn commit(j: &Job, h: &Host<'_>, l: &mut Ledger) -> R<()> {
                 || s.base.as_ref() != Some(&goal)
                 || (!r.pending && r.hash.as_ref() != Some(&goal)));
     l.live.stores.insert(j.id.clone(), s);
+    l.live.retired_store_keys.remove(&j.id);
     h.save(l)?;
     if replan {
         return Err(err("E_REPLAN", &j.dir));
