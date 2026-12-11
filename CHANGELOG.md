@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.1] - 2026-12-11
+
+### Fixes
+
+- **Batch custom stores declaring `capabilities.batch = true`**: `plan`, `pull`/`pull-diff`, and `apply` now group read and write calls into one `read_batch` / `apply_batch` round trip for custom Lua and external store plugins declaring `capabilities.batch = true`, not only built-in stores.
+- **Structured Lua plugin error codes**: Preserve `E_*` diagnostic codes (such as `E_STORE_READ`, `E_STORE_TYPE`, `E_STORE_VERIFY`, and `E_TARGET_LOCKED`) surfaced inside Lua runtime errors rather than collapsing them to `E_PLUGIN_CALL`.
+- **Linux release static OpenSSL linking**: Pass `OPENSSL_NO_PKG_CONFIG=1`, `OPENSSL_LIB_DIR`, and `OPENSSL_INCLUDE_DIR` in `.github/workflows/release.yml` so Linux release binaries link `libssl.a`/`libcrypto.a` statically without dynamic `libssl.so`/`libcrypto.so` dependencies.
+
 ## [0.3.0] - 2026-12-11
 
 ### New Features
