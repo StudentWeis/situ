@@ -2,6 +2,21 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.0] - 2026-12-11
+
+### New Features
+
+- **Single-step bidirectional sync planning (`sync --plan`, `--expect-plan`)**: `situ sync` now supports `--plan [--diff]` for read-only combined pull/apply previews with a bound `plan_digest`, and `--expect-plan <digest>` to refuse commit if repository or host state changes between preview and execution (`E_PLAN_CHANGED`).
+- **Drift-only background watching (`watch --pull-drift`)**: `situ watch` can now watch two-way store targets and automatically run `pull --only-drift --expect-plan` after debounce, without applying repository edits or masking conflicts.
+- **Store shorthand values and opt-in key discovery (`pull_new_keys = "discover"`)**: Store `values` now accept plain TOML literals alongside typed `{ type, value }` tables (with typed rewrites preserved on pull), and store plugins implementing `capabilities.discover` can opt in to pulling newly discovered keys while honoring `allowed_keys`, `constraints`, `pending_activation`, and retired-key tombstones.
+- **Cooperative lock helpers and ordered `merge_by` lists**: Shared fragments add `lock_strategy.create = true` and `order = "declared_first"` for keyed list merges across JSON, JSONC, and TOML; Lua plugins gain write-phase cooperative locking via `situ.fs.with_lock(path, fn)`.
+- **CLI workflows and manifest capabilities**: Added repository auto-discovery (`SITU_REPO` and parent `situ.toml`), `init`, `profile`, and `completions` commands, redacted interactive `--diff` previews, format-preserving INI patches, `file` `source_glob`, and expanded `when` conditions.
+
+### Improvements
+
+- **`launchd` effector hardening**: Added `ensure_running = true` with `state = running` polling, automatic parent directory creation for in-home `StandardOutPath`/`StandardErrorPath` logs, and `bootstrap` retry on transient `already` races after `bootout`.
+- **Platform backends and recovery**: Native Windows file publishing (`CreateFileW` + `SECURITY_ATTRIBUTES`), batched built-in store operations across macOS `CFPreferences` (including `NSGlobalDomain`, `data`, `date`), Linux `dconf`, and Windows `HKCU`, cleanup-intent recovery via `confirm`, safe Lua `pcall`/`xpcall`, and static OpenSSL release builds on Linux.
+
 ## [0.2.0] - 2026-12-04
 
 ### Improvements
