@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.2] - 2026-12-11
+
+### Fixes
+
+- **Vendored static `libgit2` linking**: Enable `vendored-libgit2` on `git2` in `situ-pack` so release binaries never link against a host Homebrew or system `libgit2` shared library.
+
 ## [0.3.1] - 2026-12-11
 
 ### Fixes
