@@ -448,6 +448,21 @@ fn lua_claim(c: &Claim, roots: Option<&[PathBuf]>) -> Option<R<situ_lua::Claim>>
     let path = c.path()?;
     Some(situ_lua::Claim::resolve(kind, path, roots).map_err(|_| err("E_PLUGIN_CLAIMS", path)))
 }
+fn has_error_code(haystack: &str, code: &str) -> bool {
+    haystack.match_indices(code).any(|(start, _)| {
+        let before_ok = start == 0
+            || !haystack[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after = &haystack[start + code.len()..];
+        let after_ok = after
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        before_ok && after_ok
+    })
+}
 fn plugin_error(x: &anyhow::Error, dir: &Path) -> Diagnostic {
     let code = x.to_string();
     for k in [
@@ -490,7 +505,7 @@ fn plugin_error(x: &anyhow::Error, dir: &Path) -> Diagnostic {
         "E_SHARED_LOCK_BUSY",
         "E_SHARED_LOCK_CHANGED",
     ] {
-        if code.starts_with(k) {
+        if has_error_code(&code, k) {
             return err(k, dir);
         }
     }

@@ -1639,3 +1639,97 @@ return situ.store({
     assert!(manifest.contains("antigravity = false"), "{manifest}");
     repo.run(&["status"], 0);
 }
+
+#[test]
+fn lua_store_batch_groups_apply_and_surfaces_structured_error_codes() {
+    let repo = Repo::new(
+        r#"[[stores]]
+name='batched'
+store='batched'
+direction='two_way'
+[stores.params]
+file='${home}/store.json'
+log='${home}/calls.txt'
+[stores.values]
+a = true
+b = false
+c = true
+"#,
+    );
+    repo.lua(
+        "batched",
+        r#"
+local function read_doc(path)
+  if not situ.fs.exists(path) then return {} end
+  local ok, doc = pcall(situ.json.decode, situ.fs.read(path))
+  if not ok or type(doc) ~= 'table' then error('E_STORE_READ: corrupt json') end
+  return doc
+end
+return situ.store({
+  params_schema = {
+    type = 'object',
+    properties = { file = { type = 'string' }, log = { type = 'string' } },
+    required = { 'file', 'log' },
+    additionalProperties = false,
+  },
+  claims = {
+    { kind = 'file', param = 'file' },
+    { kind = 'file', param = 'log' },
+  },
+  capabilities = {
+    read = true,
+    apply = true,
+    unset = false,
+    pull = true,
+    batch = true,
+    stage = 'stores',
+    concurrency = 'atomic',
+  },
+  read_batch = function(req)
+    local doc = read_doc(req.params.file)
+    local out = {}
+    for _, item in ipairs(req.items) do
+      local v = doc[item.key]
+      if v == nil then
+        table.insert(out, { key = item.key, value = situ.json.decode('null') })
+      else
+        table.insert(out, { key = item.key, value = situ.typed('bool', v) })
+      end
+    end
+    return { items = out, warnings = situ.empty_array() }
+  end,
+  apply_batch = function(req)
+    local doc = read_doc(req.params.file)
+    local prev = situ.fs.exists(req.params.log) and situ.fs.read(req.params.log) or ''
+    situ.fs.write_atomic(req.params.log, prev .. tostring(#req.items) .. '\n')
+    local out = {}
+    for _, item in ipairs(req.items) do
+      doc[item.key] = item.value.value
+      table.insert(out, { key = item.key, op_id = item.op_id, outcome = 'committed', activation = 'active' })
+    end
+    situ.fs.write_atomic(req.params.file, situ.json.encode(doc))
+    return { items = out, warnings = situ.empty_array() }
+  end,
+})
+"#,
+    );
+    repo.run(&["trust"], 0);
+    repo.run(&["apply"], 0);
+    assert_eq!(
+        fs::read_to_string(repo.home.join("calls.txt")).unwrap(),
+        "3\n"
+    );
+    repo.run(&["status"], 0);
+
+    // Corrupting the backing store must surface E_STORE_READ rather than generic E_PLUGIN_CALL.
+    fs::write(repo.home.join("store.json"), "{broken").unwrap();
+    let blocked = repo.run(&["plan"], 3);
+    assert!(
+        blocked["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["code"] == "E_STORE_READ"),
+        "{blocked}"
+    );
+}

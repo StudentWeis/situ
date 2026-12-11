@@ -621,17 +621,15 @@ impl Plan {
             let mut idx = 0;
             while idx < stage_jobs.len() {
                 let j = stage_jobs[idx];
-                // Group contiguous native-store apply/retry jobs belonging to the same store
-                // into a single batch read+apply round trip.
-                if stage == "stores"
-                    && matches!(j.plugin.as_str(), "macos-defaults" | "dconf" | "win-reg")
-                    && matches!(j.decision, "apply" | "retry")
-                {
+                // Group contiguous store apply/retry jobs belonging to the same store
+                // declaration into one batch round trip when the store declares `batch = true`.
+                if matches!(j.task, Task::Store { .. }) && matches!(j.decision, "apply" | "retry") {
                     let group_owner = plan::owner(&j.id);
                     let mut end = idx + 1;
                     while end < stage_jobs.len() {
                         let next = stage_jobs[end];
-                        if next.plugin == j.plugin
+                        if matches!(next.task, Task::Store { .. })
+                            && next.plugin == j.plugin
                             && plan::owner(&next.id) == group_owner
                             && next.params == j.params
                             && matches!(next.decision, "apply" | "retry")
@@ -643,61 +641,68 @@ impl Plan {
                     }
                     if end - idx > 1 {
                         let batch = &stage_jobs[idx..end];
-                        let conflicts: BTreeSet<String> = batch
-                            .iter()
-                            .flat_map(|job| job.conflicts.iter().cloned())
-                            .collect();
-                        if !conflicts.is_empty() {
-                            control::check_process_names(&conflicts, &j.dir)?;
-                        }
                         let h = Host::new(e, r, j)?;
-                        for job in batch {
-                            h.check(job)?;
-                            let current = h.call(job, "describe", json!({}))?;
-                            if job.claims != plan::resolve_claims(job, e, &current)? {
-                                return Err(err("E_PLAN_CHANGED", &job.dir));
+                        let first_desc = h.call(j, "describe", json!({}))?;
+                        if first_desc["capabilities"]["batch"] == true {
+                            let conflicts: BTreeSet<String> = batch
+                                .iter()
+                                .flat_map(|job| job.conflicts.iter().cloned())
+                                .collect();
+                            if !conflicts.is_empty() {
+                                control::check_process_names(&conflicts, &j.dir)?;
                             }
-                        }
-                        let outcomes = store::commit_batch(batch, &h, l)?;
-                        for w in h.warnings.take() {
-                            if !self.warnings.contains(&w) {
-                                self.warnings.push(w);
-                            }
-                        }
-                        let mut first_err: Option<Diagnostic> = None;
-                        for (job, res) in batch.iter().zip(outcomes) {
-                            match res {
-                                Ok(()) => {
-                                    let status = if l
-                                        .live
-                                        .stores
-                                        .get(&job.id)
-                                        .is_some_and(|s| s.pending_activation)
-                                    {
-                                        "pending_activation"
-                                    } else {
-                                        "applied"
-                                    };
-                                    self.results.push(json!({"id": job.id, "status": status}));
-                                    completed.push(PathBuf::from(&job.id));
+                            for (offset, job) in batch.iter().enumerate() {
+                                h.check(job)?;
+                                let current = if offset == 0 {
+                                    first_desc.clone()
+                                } else {
+                                    h.call(job, "describe", json!({}))?
+                                };
+                                if job.claims != plan::resolve_claims(job, e, &current)? {
+                                    return Err(err("E_PLAN_CHANGED", &job.dir));
                                 }
-                                Err(diag) => {
-                                    self.results.push(json!({
-                                        "id": job.id,
-                                        "status": "failed",
-                                        "code": diag.0
-                                    }));
-                                    if first_err.is_none() {
-                                        first_err = Some(diag);
+                            }
+                            let outcomes = store::commit_batch(batch, &h, l)?;
+                            for w in h.warnings.take() {
+                                if !self.warnings.contains(&w) {
+                                    self.warnings.push(w);
+                                }
+                            }
+                            let mut first_err: Option<Diagnostic> = None;
+                            for (job, res) in batch.iter().zip(outcomes) {
+                                match res {
+                                    Ok(()) => {
+                                        let status = if l
+                                            .live
+                                            .stores
+                                            .get(&job.id)
+                                            .is_some_and(|s| s.pending_activation)
+                                        {
+                                            "pending_activation"
+                                        } else {
+                                            "applied"
+                                        };
+                                        self.results.push(json!({"id": job.id, "status": status}));
+                                        completed.push(PathBuf::from(&job.id));
+                                    }
+                                    Err(diag) => {
+                                        self.results.push(json!({
+                                            "id": job.id,
+                                            "status": "failed",
+                                            "code": diag.0
+                                        }));
+                                        if first_err.is_none() {
+                                            first_err = Some(diag);
+                                        }
                                     }
                                 }
                             }
+                            if let Some(err_diag) = first_err {
+                                return Err(err_diag);
+                            }
+                            idx = end;
+                            continue;
                         }
-                        if let Some(err_diag) = first_err {
-                            return Err(err_diag);
-                        }
-                        idx = end;
-                        continue;
                     }
                 }
                 if matches!(

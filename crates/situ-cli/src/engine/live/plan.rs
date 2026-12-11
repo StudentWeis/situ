@@ -344,15 +344,14 @@ pub(in super::super) fn preflight(
         .into_par_iter()
         .map(|jobs| {
             let mut p = Plan::default();
-            // Prefetch keys for built-in stores in one batch read per store declaration.
+            // Prefetch keys in one batch read per store declaration when `capabilities.batch` is true.
             let mut prefetched: BTreeMap<String, store::Read> = BTreeMap::new();
             let mut store_groups: BTreeMap<(&str, String), Vec<&Job>> = BTreeMap::new();
             for j in &jobs {
                 if e.only.as_ref().is_some_and(|id| id != &j.id) {
                     continue;
                 }
-                if matches!(j.plugin.as_str(), "macos-defaults" | "dconf" | "win-reg")
-                    && matches!(j.task, Task::Store { .. })
+                if matches!(j.task, Task::Store { .. })
                     && l.live.stores.get(&j.id).is_none_or(|s| !s.unresolved())
                     && !l.live.cleanup_intents.contains_key(&j.id)
                 {
@@ -365,6 +364,11 @@ pub(in super::super) fn preflight(
             for group in store_groups.into_values() {
                 if group.len() > 1
                     && let Ok(h) = Host::new(e, r, group[0])
+                    && let Ok(desc) = h.call(group[0], "describe", json!({}))
+                    && desc["capabilities"]["batch"] == true
+                    && desc["kind"].as_str().is_none_or(|k| k == "store")
+                    && schema::validate(&desc["params_schema"], &group[0].params, &group[0].dir)
+                        .is_ok()
                     && let Ok(batch) = store::read_many(&group, &h, l)
                 {
                     prefetched.extend(batch);

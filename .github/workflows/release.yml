@@ -72,7 +72,12 @@ jobs:
             sudo apt-get update
             sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends pkg-config libssl-dev zlib1g-dev
           fi
-          printf 'OPENSSL_STATIC=1\n' >> "$GITHUB_ENV"
+          openssl_lib_dir="$(pkg-config --variable=libdir openssl)"
+          openssl_include_dir="$(pkg-config --variable=includedir openssl)"
+          test -f "${openssl_lib_dir}/libssl.a"
+          test -f "${openssl_lib_dir}/libcrypto.a"
+          printf 'OPENSSL_STATIC=1\nOPENSSL_NO_PKG_CONFIG=1\nOPENSSL_LIB_DIR=%s\nOPENSSL_INCLUDE_DIR=%s\n' \
+            "$openssl_lib_dir" "$openssl_include_dir" >> "$GITHUB_ENV"
 
       - name: Configure static OpenSSL on macOS
         if: runner.os == 'macOS'

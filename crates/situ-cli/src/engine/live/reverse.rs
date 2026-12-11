@@ -254,9 +254,7 @@ pub(in crate::engine) fn reverse(
     let mut prefetched: BTreeMap<String, store::Read> = BTreeMap::new();
     let mut groups: BTreeMap<(&str, String), Vec<&Job>> = BTreeMap::new();
     for j in &all_jobs {
-        if matches!(j.plugin.as_str(), "macos-defaults" | "dconf" | "win-reg")
-            && l.live.stores.get(&j.id).is_none_or(|s| !s.unresolved())
-        {
+        if l.live.stores.get(&j.id).is_none_or(|s| !s.unresolved()) {
             groups
                 .entry((plan::owner(&j.id), j.params.to_string()))
                 .or_default()
@@ -266,6 +264,10 @@ pub(in crate::engine) fn reverse(
     for group in groups.into_values() {
         if group.len() > 1
             && let Ok(h) = Host::new(e, r, group[0])
+            && let Ok(desc) = h.call(group[0], "describe", json!({}))
+            && desc["capabilities"]["batch"] == true
+            && desc["kind"].as_str().is_none_or(|k| k == "store")
+            && schema::validate(&desc["params_schema"], &group[0].params, &group[0].dir).is_ok()
             && let Ok(batch) = store::read_many(&group, &h, l)
         {
             prefetched.extend(batch);
