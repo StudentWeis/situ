@@ -11,7 +11,7 @@ repository.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 fs2 = "0.4"
-git2 = { version = "0.21", default-features = false, features = ["https"] }
+git2 = { version = "0.21", default-features = false, features = ["https", "vendored-libgit2"] }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
