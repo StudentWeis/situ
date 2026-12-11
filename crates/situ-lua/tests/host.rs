@@ -257,3 +257,112 @@ fn pcall_catches_codec_errors_but_never_bypasses_instruction_limit() -> Result<(
     assert!(err.to_string().contains("Lua instruction limit"), "{err}");
     Ok(())
 }
+
+#[test]
+fn with_lock_enforces_claims_contention_and_releases_on_error() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().canonicalize()?;
+    let module = repo.join("lua/locker");
+    fs::create_dir_all(&module)?;
+    fs::write(
+        module.join("init.lua"),
+        r#"return {
+          inspect = function()
+            assert(not situ.fs.with_lock)
+            return { status = "pending" }
+          end,
+          apply = function(req)
+            if req.mode == "create_and_write" then
+              local out = situ.fs.with_lock(req.lock, { create = true }, function()
+                -- Re-entering the same lock while held must fail with contention.
+                local nested_ok = pcall(function()
+                  situ.fs.with_lock(req.lock, function() end)
+                end)
+                assert(not nested_ok)
+                situ.fs.write_atomic(req.target, "locked-write")
+                return "done"
+              end)
+              return { committed = true, settled = true, receipt = { value = out } }
+            elseif req.mode == "error_releases" then
+              local ok = pcall(function()
+                situ.fs.with_lock(req.lock, function()
+                  error("fail-inside-lock")
+                end)
+              end)
+              assert(not ok)
+              -- Lock must have been released after the callback error.
+              local after = situ.fs.with_lock(req.lock, function() return "reacquired" end)
+              return { committed = true, settled = true, receipt = { value = after } }
+            else
+              situ.fs.with_lock(req.lock, function() end)
+              return { committed = true, settled = true, receipt = {} }
+            end
+          end
+        }"#,
+    )?;
+    let host = load(&repo)?;
+    let target = repo.join("config.json");
+    let lock = repo.join("config.json.lock");
+    let unclaimed = repo.join("unclaimed.lock");
+    let ctx = Context {
+        isolated_roots: Some(vec![repo.clone()]),
+        claims: vec![
+            Claim::resolve(ClaimKind::File, &target, Some(std::slice::from_ref(&repo)))?,
+            Claim::resolve(ClaimKind::File, &lock, Some(std::slice::from_ref(&repo)))?,
+        ],
+        ..Default::default()
+    };
+
+    host.call("locker", Method::Inspect, &Value::Null, &ctx, None)?;
+
+    let res = host.call(
+        "locker",
+        Method::Apply,
+        &json!({"mode": "create_and_write", "target": target, "lock": lock}),
+        &ctx,
+        None,
+    )?;
+    assert_eq!(res["receipt"]["value"], "done");
+    assert_eq!(fs::read_to_string(&target)?, "locked-write");
+    assert!(lock.is_file());
+
+    let res2 = host.call(
+        "locker",
+        Method::Apply,
+        &json!({"mode": "error_releases", "target": target, "lock": lock}),
+        &ctx,
+        None,
+    )?;
+    assert_eq!(res2["receipt"]["value"], "reacquired");
+
+    // External holder blocks with_lock.
+    let external = fs::OpenOptions::new().read(true).write(true).open(&lock)?;
+    external.try_lock()?;
+    let busy = host
+        .call(
+            "locker",
+            Method::Apply,
+            &json!({"mode": "simple", "lock": lock}),
+            &ctx,
+            None,
+        )
+        .unwrap_err();
+    assert!(busy.to_string().contains("E_SHARED_LOCK_BUSY"), "{busy}");
+    drop(external);
+
+    // Unclaimed lock path is denied.
+    let denied = host
+        .call(
+            "locker",
+            Method::Apply,
+            &json!({"mode": "simple", "lock": unclaimed}),
+            &ctx,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        denied.to_string().contains("write outside granted claims"),
+        "{denied}"
+    );
+    Ok(())
+}

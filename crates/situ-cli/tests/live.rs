@@ -1424,3 +1424,218 @@ b={type='int',value=2}
     let with_diff = multi.run(&["pull-diff", "--only-drift", "--diff"], 0);
     assert_eq!(with_diff["diffs"][0]["local_value"]["value"], "two");
 }
+
+#[test]
+fn store_shorthand_literals_round_trip_through_apply_and_pull() {
+    let repo = Repo::new(
+        r#"[[stores]]
+name='prefs'
+store='macos-defaults'
+direction='two_way'
+[stores.params]
+domain='test.shorthand'
+[stores.values]
+theme = "light" # keep comment
+count = 3
+enabled = true
+fonts = ["MapleMono"]
+[stores.constraints.count]
+minimum = 0
+maximum = 5
+"#,
+    );
+    repo.run(&["apply"], 0);
+    repo.run(&["status"], 0);
+
+    for entry in fs::read_dir(&repo.home).unwrap() {
+        let p = entry.unwrap().path();
+        let mut obs: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        if obs["value"]["value"] == "light" {
+            obs["value"]["value"] = "dark".into();
+            fs::write(&p, serde_json::to_vec(&obs).unwrap()).unwrap();
+        } else if obs["value"]["value"] == 3 {
+            obs["value"]["value"] = 4.into();
+            fs::write(&p, serde_json::to_vec(&obs).unwrap()).unwrap();
+        }
+    }
+
+    let preview = repo.run(&["pull-diff", "--only-drift", "--diff"], 0);
+    let digest = preview["plan_digest"].as_str().unwrap();
+    repo.run(&["pull", "--only-drift", "--expect-plan", digest], 0);
+    let manifest = fs::read_to_string(repo.root.join("unit/unit.toml")).unwrap();
+    assert!(
+        manifest.contains("theme = \"dark\" # keep comment"),
+        "{manifest}"
+    );
+    assert!(manifest.contains("count = 4"), "{manifest}");
+    assert!(!manifest.contains("type ="), "{manifest}");
+    repo.run(&["status"], 0);
+}
+
+#[test]
+fn lua_store_discover_pulls_new_keys_respects_pending_and_prevents_resurrection() {
+    let repo = Repo::new(
+        r#"[[stores]]
+name='providers'
+store='demo'
+direction='two_way'
+pull_new_keys='discover'
+[stores.params]
+file='${home}/providers.json'
+lock='${home}/providers.json.lock'
+[stores.values]
+codex = true
+"#,
+    );
+    repo.lua(
+        "demo",
+        r#"
+local function read_doc(path)
+  if not situ.fs.exists(path) then return { providers = {}, pending = false } end
+  return situ.json.decode(situ.fs.read(path))
+end
+return situ.store({
+  params_schema = {
+    type = 'object',
+    properties = { file = { type = 'string' }, lock = { type = 'string' } },
+    required = { 'file', 'lock' },
+    additionalProperties = false,
+  },
+  claims = {
+    { kind = 'file', param = 'file' },
+    { kind = 'file', param = 'lock' },
+  },
+  capabilities = {
+    read = true,
+    apply = true,
+    unset = false,
+    pull = true,
+    discover = true,
+    batch = false,
+    stage = 'stores',
+    concurrency = 'atomic',
+  },
+  watch_targets = function(req)
+    return { { kind = 'file', path = req.params.file } }
+  end,
+  read_batch = function(req)
+    local doc = read_doc(req.params.file)
+    local act = doc.pending and 'pending_activation' or 'active'
+    local out = {}
+    for _, item in ipairs(req.items) do
+      local v = doc.providers[item.key]
+      if v == nil then
+        table.insert(out, { key = item.key, value = situ.json.decode('null'), activation = act })
+      else
+        table.insert(out, { key = item.key, value = situ.typed('bool', v), activation = act })
+      end
+    end
+    return { items = out, warnings = situ.empty_array() }
+  end,
+  apply_batch = function(req)
+    local out = {}
+    situ.fs.with_lock(req.params.lock, { create = true }, function()
+      local doc = read_doc(req.params.file)
+      for _, item in ipairs(req.items) do
+        doc.providers[item.key] = item.value.value
+        table.insert(out, {
+          key = item.key,
+          op_id = item.op_id,
+          outcome = 'committed',
+          activation = 'active',
+        })
+      end
+      situ.fs.write_atomic(req.params.file, situ.json.encode(doc))
+    end)
+    return { items = out, warnings = situ.empty_array() }
+  end,
+  discover = function(req)
+    local doc = read_doc(req.params.file)
+    local act = doc.pending and 'pending_activation' or 'active'
+    local keys = {}
+    for k in pairs(doc.providers) do table.insert(keys, k) end
+    table.sort(keys)
+    local out = {}
+    for _, k in ipairs(keys) do
+      table.insert(out, { key = k, value = situ.typed('bool', doc.providers[k]), activation = act })
+    end
+    return { items = out, warnings = situ.empty_array() }
+  end,
+})
+"#,
+    );
+
+    repo.run(&["trust"], 0);
+    repo.run(&["apply"], 0);
+    assert!(repo.home.join("providers.json.lock").is_file());
+    repo.run(&["status"], 0);
+
+    // Local app toggles codex and adds antigravity while pending activation: pull must block.
+    fs::write(
+        repo.home.join("providers.json"),
+        r#"{"providers":{"codex":false,"antigravity":true},"pending":true}"#,
+    )
+    .unwrap();
+    let blocked = repo.run(&["pull-diff", "--only-drift"], 3);
+    assert!(
+        blocked["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["code"] == "E_PENDING_ACTIVATION"),
+        "{blocked}"
+    );
+
+    // Once active, watch --pull-drift pulls both modified and newly discovered keys.
+    fs::write(
+        repo.home.join("providers.json"),
+        r#"{"providers":{"codex":false,"antigravity":true},"pending":false}"#,
+    )
+    .unwrap();
+    repo.run(
+        &["watch", "--pull-drift", "--once", "--json-events", "app"],
+        0,
+    );
+    let manifest = fs::read_to_string(repo.root.join("unit/unit.toml")).unwrap();
+    assert!(manifest.contains("codex = false"), "{manifest}");
+    assert!(manifest.contains("antigravity = true"), "{manifest}");
+    repo.run(&["status"], 0);
+
+    // Removing antigravity from unit.toml and applying abandons it with a retired tombstone.
+    let without_ag = manifest
+        .lines()
+        .filter(|l| !l.starts_with("antigravity"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(repo.root.join("unit/unit.toml"), &without_ag).unwrap();
+    repo.run(&["apply"], 0);
+
+    // While antigravity remains locally, discover must NOT resurrect it.
+    let preview = repo.run(&["pull-diff", "--only-drift"], 0);
+    assert!(preview["atoms"].as_array().unwrap().is_empty(), "{preview}");
+
+    // Once antigravity disappears locally and a new key copilot appears, pulling cleans up the tombstone.
+    fs::write(
+        repo.home.join("providers.json"),
+        r#"{"providers":{"codex":false,"copilot":true},"pending":false}"#,
+    )
+    .unwrap();
+    repo.run(&["pull", "--only-drift"], 0);
+    let manifest = fs::read_to_string(repo.root.join("unit/unit.toml")).unwrap();
+    assert!(manifest.contains("copilot = true"), "{manifest}");
+    assert!(!manifest.contains("antigravity"), "{manifest}");
+
+    // If antigravity appears again later as a brand-new provider, it can now be discovered.
+    fs::write(
+        repo.home.join("providers.json"),
+        r#"{"providers":{"codex":false,"copilot":true,"antigravity":false},"pending":false}"#,
+    )
+    .unwrap();
+    let sync_preview = repo.run(&["sync", "--plan", "--diff"], 0);
+    let digest = sync_preview["plan_digest"].as_str().unwrap();
+    repo.run(&["sync", "--expect-plan", digest], 0);
+    let manifest = fs::read_to_string(repo.root.join("unit/unit.toml")).unwrap();
+    assert!(manifest.contains("antigravity = false"), "{manifest}");
+    repo.run(&["status"], 0);
+}

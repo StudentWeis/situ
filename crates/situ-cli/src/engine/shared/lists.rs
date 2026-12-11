@@ -7,6 +7,8 @@ pub(super) struct List {
     mode: Mode,
     #[serde(alias = "key", alias = "by")]
     match_key: Option<String>,
+    #[serde(default)]
+    order: Option<Order>,
     on_remove: Option<OnRemove>,
     #[schemars(with = "Vec<Value>")]
     values: Vec<toml::Value>,
@@ -17,6 +19,13 @@ enum Mode {
     Replace,
     Union,
     MergeBy,
+}
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Order {
+    #[default]
+    Preserve,
+    DeclaredFirst,
 }
 pub(super) struct Origin {
     pub list: usize,
@@ -31,6 +40,7 @@ impl List {
         }
         if matches!(self.mode, Mode::MergeBy) != self.match_key.is_some()
             || self.match_key.as_ref().is_some_and(String::is_empty)
+            || (self.order.is_some() && !matches!(self.mode, Mode::MergeBy))
         {
             return Some("E_LIST_KEY");
         }
@@ -68,6 +78,7 @@ impl List {
             return Err(err(code, dir));
         }
         let key = self.match_key.as_deref();
+        let order = self.order.unwrap_or_default();
         let mut values =
             serde_json::to_value(self.values).map_err(|_| err("E_PATCH_VALUE", dir))?;
         let literal = !values.to_string().contains("${");
@@ -95,6 +106,7 @@ impl List {
             return add(Selector::Field(self.path), values, None);
         }
         let mut seen = BTreeSet::new();
+        let mut declared_ids = Vec::new();
         for v in values.as_array().ok_or_else(|| err("E_PATCH_VALUE", dir))? {
             if let Some(key) = key {
                 let id = v
@@ -105,6 +117,7 @@ impl List {
                 if !seen.insert(hash.clone()) {
                     return Err(err("E_LIST_KEY", dir));
                 }
+                declared_ids.push(id.clone());
                 let mut obj = v.as_object().ok_or_else(|| err("E_LIST_KEY", dir))?.clone();
                 obj.remove(key);
                 if obj.is_empty() {
@@ -140,6 +153,19 @@ impl List {
                     None,
                 )?;
             }
+        }
+        if let Some(key) = key
+            && order == Order::DeclaredFirst
+            && !declared_ids.is_empty()
+        {
+            add(
+                Selector::KeyedOrder {
+                    path: self.path,
+                    key: key.into(),
+                },
+                json!({"order": declared_ids, "prefix": true}),
+                Some(Value::Array(declared_ids)),
+            )?;
         }
         Ok(())
     }

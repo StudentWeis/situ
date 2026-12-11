@@ -44,6 +44,13 @@ impl Store for Port<'_> {
     fn watch_targets(&self, params: &Json) -> Result<Vec<Json>> {
         self.invoke(Method::WatchTargets, json!({"params":params}), None)
     }
+    fn discover(&self, params: &Json, declared_keys: &[String]) -> Result<Batch<DiscoveredItem>> {
+        self.invoke(
+            Method::Discover,
+            json!({"params":params,"declared_keys":declared_keys}),
+            None,
+        )
+    }
 }
 impl Effector for Port<'_> {
     type Error = anyhow::Error;

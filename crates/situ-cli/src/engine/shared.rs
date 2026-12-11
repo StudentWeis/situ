@@ -73,6 +73,8 @@ enum IfMissing {
 #[serde(deny_unknown_fields)]
 struct Lock {
     file: String,
+    #[serde(default)]
+    create: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,6 +132,8 @@ pub(super) struct Group {
     format: Format,
     #[serde(skip_serializing_if = "Option::is_none")]
     lock: Option<PathBuf>,
+    #[serde(skip)]
+    lock_create: bool,
     atoms: BTreeMap<String, Op>,
 }
 #[derive(Default, Serialize)]
@@ -280,16 +284,15 @@ impl Fragment {
                 .get(p)
                 .is_some_and(|c| c.atoms.values().any(|a| a.unit == unit))
         })?;
-        let lock = self
-            .lock_strategy
-            .map(|l| {
+        let (lock, lock_create) = match self.lock_strategy {
+            Some(l) => {
                 if l.file.is_empty() {
-                    Err(err("E_SHARED_LOCK_REQUIRED", &p))
-                } else {
-                    env.path(&l.file, dir)
+                    return Err(err("E_SHARED_LOCK_REQUIRED", &p));
                 }
-            })
-            .transpose()?;
+                (Some(env.path(&l.file, dir)?), l.create)
+            }
+            None => (None, false),
+        };
         let mut defs = vec![];
         let mut origins = BTreeMap::new();
         let adoption = document::Adoption::new(
@@ -395,9 +398,10 @@ impl Fragment {
         let group = groups.0.entry(p.clone()).or_insert_with(|| Group {
             format,
             lock: lock.clone(),
+            lock_create,
             atoms: BTreeMap::new(),
         });
-        if group.format != format || group.lock != lock {
+        if group.format != format || group.lock != lock || group.lock_create != lock_create {
             return Err(err("E_OWNER_CONFLICT", &p));
         }
         for (selector, value) in defs {
@@ -440,6 +444,11 @@ impl Fragment {
             let whole_object =
                 matches!(&selector,Selector::Field(p) if self.replace_paths.contains(p));
             let order = group.atoms.len();
+            let op_pull = if matches!(selector, Selector::KeyedOrder { .. }) {
+                None
+            } else {
+                pull
+            };
             group.atoms.insert(
                 key,
                 Op {
@@ -449,8 +458,10 @@ impl Fragment {
                     whole_object,
                     withdrawn: false,
                     unit: unit.into(),
-                    pull,
-                    reversible: reversible && origin.as_ref().is_none_or(|o| o.literal),
+                    pull: op_pull,
+                    reversible: reversible
+                        && !matches!(selector, Selector::KeyedOrder { .. })
+                        && origin.as_ref().is_none_or(|o| o.literal),
                     created,
                     if_missing: self.if_missing,
                     origin,
@@ -498,6 +509,7 @@ impl Groups {
                 let g = self.0.entry(p.clone()).or_insert_with(|| Group {
                     format: c.format,
                     lock: c.lock.clone(),
+                    lock_create: false,
                     atoms: BTreeMap::new(),
                 });
                 g.atoms.entry(k.clone()).or_insert_with(|| Op {
@@ -520,6 +532,7 @@ impl Groups {
                     desired: fingerprint(&None),
                     on_remove: a.on_remove,
                     action: if a.on_remove == OnRemove::Prune
+                        && !matches!(a.selector, Selector::KeyedOrder { .. })
                         && (!matches!(a.selector, Selector::Member { .. }) || a.created)
                     {
                         "remove"
@@ -691,7 +704,7 @@ impl Groups {
                     .values()
                     .any(|a| matches!(a.action, "record" | "publish" | "prune" | "forget"))
             {
-                check_lock(lock)?;
+                check_lock(lock, g.lock_create)?;
             }
         }
         Ok(())
@@ -744,7 +757,10 @@ impl Groups {
                 }
                 std::collections::btree_map::Entry::Occupied(mut o) => {
                     let current = o.get_mut();
-                    if current.lock != g.lock || current.format != g.format {
+                    if current.lock != g.lock
+                        || current.lock_create != g.lock_create
+                        || current.format != g.format
+                    {
                         return Err(err("E_OWNER_CONFLICT", &p));
                     }
                     for (k, op) in g.atoms {
@@ -786,27 +802,25 @@ impl Groups {
         })
     }
     pub(super) fn locks(&self) -> R<Vec<File>> {
-        self.0
-            .values()
-            .filter(|g| {
-                g.atoms
-                    .values()
-                    .any(|a| !matches!(a.action, "ok" | "release" | "skipped"))
-            })
-            .filter_map(|g| g.lock.as_ref())
-            .collect::<BTreeSet<_>>()
+        let mut requested: BTreeMap<&PathBuf, bool> = BTreeMap::new();
+        for g in self.0.values().filter(|g| {
+            g.atoms
+                .values()
+                .any(|a| !matches!(a.action, "ok" | "release" | "skipped"))
+        }) {
+            if let Some(lock) = &g.lock {
+                let slot = requested.entry(lock).or_insert(false);
+                *slot |= g.lock_create;
+            }
+        }
+        requested
             .into_iter()
-            .map(|p| {
-                check_lock(p)?;
-                let identity = disk(situ_pal::file_identity(p), p)?;
-                let f = disk(OpenOptions::new().read(true).write(true).open(p), p)?;
-                f.try_lock().map_err(|_| err("E_SHARED_LOCK_BUSY", p))?;
-                if disk(situ_pal::entry(p), p)? != *p
-                    || disk(situ_pal::file_identity(p), p)? != identity
-                {
-                    return Err(err("E_SHARED_LOCK_CHANGED", p));
+            .map(|(p, create)| {
+                check_lock(p, create)?;
+                if create {
+                    directory(p.parent().ok_or_else(|| err("E_TARGET", p))?, true)?;
                 }
-                Ok(f)
+                disk(situ_pal::acquire_lock(p, create), p)
             })
             .collect()
     }
@@ -916,23 +930,30 @@ impl Groups {
                     .filter(|a| !matches!(a.action, "release" | "skipped"))
                     .collect::<Vec<_>>();
                 ordered.sort_by_key(|op| op.order);
-                for op in ordered {
-                    let change = matches!(op.action, "publish" | "prune").then_some(&op.value);
+                for op in &ordered {
                     if op
                         .adoption
-                        .proof(&text, &op.selector)
+                        .proof(&before_text, &op.selector)
                         .map_err(|_| err("E_BLOCK_ADOPTION", p))?
                         != op.migration
                     {
                         return Err(err("E_TARGET_CHANGED", p));
                     }
-                    let (old, next, _) = op
-                        .edit(g.format, &text, change)
+                    let (old, _, _) = op
+                        .edit(g.format, &before_text, None)
                         .map_err(|_| err("E_SHARED_FORMAT", p))?;
                     if old.as_ref().map(|_| fingerprint(&old)) != op.local {
                         return Err(err("E_TARGET_CHANGED", p));
                     }
-                    text = next;
+                }
+                for op in ordered {
+                    let change = matches!(op.action, "publish" | "prune").then_some(&op.value);
+                    if change.is_some() {
+                        let (_, next, _) = op
+                            .edit(g.format, &text, change)
+                            .map_err(|_| err("E_SHARED_FORMAT", p))?;
+                        text = next;
+                    }
                 }
                 if g.changes_target() {
                     check_replace(p)?;
@@ -1025,11 +1046,18 @@ impl Group {
             .any(|a| matches!(a.action, "publish" | "prune"))
     }
 }
-fn check_lock(p: &Path) -> R<()> {
-    if !metadata(p)?.is_some_and(|m| m.is_file()) {
-        return Err(err("E_SHARED_LOCK_REQUIRED", p));
+fn check_lock(p: &Path, create: bool) -> R<()> {
+    match metadata(p)? {
+        None if create => Ok(()),
+        Some(m) if m.is_file() => {
+            if !disk(situ_pal::is_owned_lock_file(p), p)? {
+                return Err(err("E_SHARED_LOCK_REQUIRED", p));
+            }
+            check_replace(p)
+        }
+        Some(_) => Err(err("E_TARGET_TYPE", p)),
+        None => Err(err("E_SHARED_LOCK_REQUIRED", p)),
     }
-    check_replace(p)
 }
 fn check_replace(p: &Path) -> R<()> {
     if let Some(m) = metadata(p)? {
@@ -1059,6 +1087,7 @@ mod watch_observation_tests {
             Group {
                 format: Format::Json,
                 lock: Some(tmp.path().join("app.lock")),
+                lock_create: false,
                 atoms: BTreeMap::new(),
             },
         )]));

@@ -51,6 +51,91 @@ fn timeout() -> u64 {
 fn object() -> Value {
     json!({})
 }
+#[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PullNewKeys {
+    #[default]
+    None,
+    Discover,
+}
+
+fn looks_like_typed_envelope(v: &Value) -> bool {
+    v.as_object().is_some_and(|map| {
+        map.get("type").is_some_and(Value::is_string)
+            && map.keys().all(|k| k == "type" || k == "value")
+    })
+}
+
+fn to_typed_shorthand(v: &Value) -> Option<Value> {
+    Some(match v {
+        Value::Null => json!({"type": "null"}),
+        Value::Bool(b) => json!({"type": "bool", "value": b}),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                json!({"type": "int", "value": i})
+            } else {
+                json!({"type": "float", "value": n.as_f64()?})
+            }
+        }
+        Value::String(s) => json!({"type": "string", "value": s}),
+        Value::Array(items) => {
+            let converted: Option<Vec<Value>> = items.iter().map(to_typed_shorthand).collect();
+            json!({"type": "array", "value": converted?})
+        }
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in map {
+                out.insert(k.clone(), to_typed_shorthand(val)?);
+            }
+            json!({"type": "object", "value": Value::Object(out)})
+        }
+    })
+}
+
+/// Normalize a manifest store value into wire `TypedValue` JSON.
+/// Explicit `{ type, value }` envelopes are preserved verbatim; native TOML
+/// scalars, arrays, and plain objects are promoted into matching `TypedValue`s.
+pub(super) fn normalize_store_value(v: &Value) -> (Value, bool) {
+    if v.is_object()
+        && (serde_json::from_value::<situ_protocol::TypedValue>(v.clone()).is_ok()
+            || looks_like_typed_envelope(v))
+    {
+        return (v.clone(), false);
+    }
+    match to_typed_shorthand(v) {
+        Some(typed) => (typed, true),
+        None => (v.clone(), false),
+    }
+}
+
+/// Convert a wire `TypedValue` back into a native TOML/JSON shorthand value when unambiguous.
+pub(super) fn from_typed_shorthand(v: &Value) -> Option<Value> {
+    match v.get("type").and_then(Value::as_str)? {
+        "bool" => Some(Value::Bool(v.get("value")?.as_bool()?)),
+        "int" => Some(json!(v.get("value")?.as_i64()?)),
+        "float" => Some(json!(v.get("value")?.as_f64()?)),
+        "string" => Some(Value::String(v.get("value")?.as_str()?.to_owned())),
+        "array" => {
+            let arr = v.get("value")?.as_array()?;
+            let items: Option<Vec<Value>> = arr.iter().map(from_typed_shorthand).collect();
+            Some(Value::Array(items?))
+        }
+        "object" => {
+            let obj = v.get("value")?.as_object()?;
+            let mut out = serde_json::Map::new();
+            for (k, val) in obj {
+                out.insert(k.clone(), from_typed_shorthand(val)?);
+            }
+            let obj_val = Value::Object(out);
+            if looks_like_typed_envelope(&obj_val) {
+                return None;
+            }
+            Some(obj_val)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Store {
@@ -62,9 +147,12 @@ pub(super) struct Store {
     on_remove: Option<OnRemove>,
     #[serde(default = "object")]
     params: Value,
+    #[serde(default)]
     values: BTreeMap<String, Value>,
     #[serde(default)]
     direction: Option<String>,
+    #[serde(default)]
+    pull_new_keys: PullNewKeys,
     #[serde(default)]
     constraints: BTreeMap<String, Constraint>,
     #[serde(default)]
@@ -79,7 +167,7 @@ pub(super) struct Store {
 impl Store {
     pub(super) fn validate_static(&self, root: &Root, p: &Path) -> R<()> {
         if !valid_id(&self.name)
-            || self.values.is_empty()
+            || (self.values.is_empty() && !matches!(self.pull_new_keys, PullNewKeys::Discover))
             || !matches!(self.stage.as_deref(), None | Some("files" | "stores"))
         {
             return Err(err("E_STORE_DECLARATION", p));
@@ -179,6 +267,8 @@ pub(super) struct LedgerState {
     cleanup_intents: BTreeMap<String, String>,
     #[serde(default)]
     cleanup_confirmed: BTreeMap<String, (String, bool)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retired_store_keys: BTreeMap<String, String>,
 }
 pub(super) fn cleanup_intent_digest(id: &str, op_id: &str) -> String {
     hash(&json!(["cleanup", id, op_id]))

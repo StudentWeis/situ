@@ -81,7 +81,12 @@ fn describe(plugin: &str, r: &V) -> Result<V> {
             json!([{"kind":"key","param":"path"}]),
         ),
         "launchd" => (
-            json!({"path":text,"name":text,"program_arguments":argv}),
+            json!({
+                "path": text,
+                "name": text,
+                "program_arguments": argv,
+                "ensure_running": {"type": "boolean"}
+            }),
             vec!["path", "name", "program_arguments"],
             json!([{"kind":"service","param":"name"}]),
         ),

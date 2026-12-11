@@ -147,7 +147,7 @@ enum Command {
         /// Optional list of unit names to inspect (defaults to all units)
         units: Vec<String>,
     },
-    /// Watch units for local drift in read-only mode and suggest pull commands
+    /// Watch units for local drift; read-only by default, or pull baselined drift with --pull-drift
     Watch {
         /// Unit names to watch
         #[arg(required = true)]
@@ -158,6 +158,9 @@ enum Command {
         /// Emit a single observation and exit
         #[arg(long)]
         once: bool,
+        /// Automatically pull baselined local-only drift into the repository (never resolves conflicts or edits live targets)
+        #[arg(long)]
+        pull_drift: bool,
     },
     /// Preview reverse changes from live targets back to the repository
     PullDiff {
@@ -183,6 +186,15 @@ enum Command {
     },
     /// Reconcile both directions (pull then apply) under one write lock
     Sync {
+        /// Preview the two-way sync plan without writing targets, manifests, or the ledger
+        #[arg(long)]
+        plan: bool,
+        /// Include unified/field diffs when previewing with --plan
+        #[arg(long, requires = "plan")]
+        diff: bool,
+        /// Abort unless the live sync plan matches this plan_digest
+        #[arg(long, conflicts_with = "plan")]
+        expect_plan: Option<String>,
         /// Optional list of unit names to synchronize (defaults to all units)
         units: Vec<String>,
     },
@@ -515,7 +527,7 @@ fn event(name: &str, data: Value) {
     println!("{}", json!({"event":name,"data":data}))
 }
 
-const SKILL_GUIDE: &str = "situ agent guide\n\nvalidate, describe, schema, and skill are static queries. Authorize live probes and writes separately.\nPreview changes with plan --json, then apply them with apply --expect-plan <digest>.\nBefore pulling bidirectional fields, run pull-diff --only-drift. Use the same scope and digest for pull. watch only reports differences.\nExit code 1 can mean that some changes were applied. Inspect the current state before retrying. Exit code 2 means status found pending work; 3 means preflight blocked the operation. Do not resolve drift, relax isolation, or clear the ledger without authorization.";
+const SKILL_GUIDE: &str = "situ agent guide\n\nvalidate, describe, schema, and skill are static queries. Authorize live probes and writes separately.\nPreview changes with plan --json, then apply them with apply --expect-plan <digest>. Preview two-way sync with sync --plan --json, then execute with sync --expect-plan <digest>.\nBefore pulling bidirectional fields, run pull-diff --only-drift. Use the same scope and digest for pull. watch is read-only unless --pull-drift is explicitly passed (which pulls baselined local-only drift without resolving conflicts).\nExit code 1 can mean that some changes were applied. Inspect the current state before retrying. Exit code 2 means status found pending work; 3 means preflight blocked the operation. Do not resolve drift, relax isolation, or clear the ledger without authorization.";
 
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
@@ -530,7 +542,12 @@ fn main() -> ExitCode {
         || (cli.prefer_local
             && !matches!(
                 cli.command,
-                Command::Pull { .. } | Command::PullDiff { .. } | Command::Watch { .. }
+                Command::Pull { .. }
+                    | Command::PullDiff { .. }
+                    | Command::Watch {
+                        pull_drift: false,
+                        ..
+                    }
             ))
     {
         eprintln!("preference applies only to the corresponding plan/write commands");
@@ -560,9 +577,10 @@ fn main() -> ExitCode {
         ref units,
         interval_ms,
         once,
+        pull_drift,
     } = cli.command
     {
-        return watch::run(&cli, units, cli.json_events, interval_ms, once);
+        return watch::run(&cli, units, cli.json_events, interval_ms, once, pull_drift);
     }
     if cli.json_events {
         event("preflight", json!({}));

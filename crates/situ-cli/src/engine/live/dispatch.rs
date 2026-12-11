@@ -404,6 +404,7 @@ impl<'a> Host<'a> {
                     "apply" => M::Apply,
                     "inspect" => M::Inspect,
                     "read_batch" => M::ReadBatch,
+                    "discover" => M::Discover,
                     "apply_batch" => M::ApplyBatch,
                     "cleanup" => M::Cleanup,
                     "watch_targets" => M::WatchTargets,
@@ -484,6 +485,10 @@ fn plugin_error(x: &anyhow::Error, dir: &Path) -> Diagnostic {
         "E_TASK_XML",
         "E_OWNER_CONFLICT",
         "E_TARGET_HARDLINK",
+        "E_TARGET_LOCKED",
+        "E_SHARED_LOCK_REQUIRED",
+        "E_SHARED_LOCK_BUSY",
+        "E_SHARED_LOCK_CHANGED",
     ] {
         if code.starts_with(k) {
             return err(k, dir);

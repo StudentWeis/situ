@@ -202,3 +202,80 @@ fn lossy_eol_or_missing_local_blocks_other_reversible_jobs() {
     assert_eq!(fs::read(s.repo.join("a/src")).unwrap(), b"a");
     assert_eq!(s.ledger(), before);
 }
+
+#[test]
+fn sync_plan_binds_both_directions_with_expect_plan_and_diffs() {
+    let s = Site::new();
+    s.run(&["apply"], 0);
+    let before = s.ledger();
+    fs::write(s.home.join("a"), "from-local\n").unwrap();
+    fs::write(s.repo.join("b/src"), "from-repo\n").unwrap();
+
+    let preview = s.run(&["sync", "--plan", "--diff"], 0);
+    assert_eq!(fs::read(s.repo.join("a/src")).unwrap(), b"a");
+    assert_eq!(fs::read(s.home.join("b")).unwrap(), b"b");
+    assert_eq!(s.ledger(), before);
+    let items = preview["items"].as_array().unwrap();
+    assert!(!items.iter().any(|i| i["status"] == "blocked"));
+    assert!(items.iter().any(|i| i["status"] == "pull"));
+    assert!(items.iter().any(|i| i["status"] == "publish"));
+    assert_eq!(preview["diffs"].as_array().unwrap().len(), 2);
+    let digest = preview["plan_digest"].as_str().unwrap().to_owned();
+    let next = preview["resolutions"][0]["argv"].as_array().unwrap();
+    assert!(next.iter().any(|v| v == "sync") && next.iter().any(|v| v == &digest));
+
+    fs::write(s.home.join("a"), "changed-again\n").unwrap();
+    let stale = s.run(&["sync", "--expect-plan", &digest], 3);
+    assert_eq!(stale["code"], "E_PLAN_CHANGED");
+    assert_eq!(fs::read(s.repo.join("a/src")).unwrap(), b"a");
+    assert_eq!(fs::read(s.home.join("b")).unwrap(), b"b");
+
+    let fresh = s.run(&["sync", "--plan"], 0);
+    let fresh_digest = fresh["plan_digest"].as_str().unwrap();
+    s.run(&["sync", "--expect-plan", fresh_digest], 0);
+    assert_eq!(fs::read(s.repo.join("a/src")).unwrap(), b"changed-again\n");
+    assert_eq!(fs::read(s.home.join("b")).unwrap(), b"from-repo\n");
+    s.run(&["status"], 0);
+
+    fs::write(s.home.join("a"), "local-conflict\n").unwrap();
+    fs::write(s.repo.join("a/src"), "repo-conflict\n").unwrap();
+    s.run(&["sync", "--plan"], 3);
+    assert_eq!(fs::read(s.repo.join("a/src")).unwrap(), b"repo-conflict\n");
+}
+
+#[test]
+fn watch_pull_drift_pulls_only_baselined_local_drift_and_rejects_prefer_local() {
+    let s = Site::new();
+    s.run(&["apply"], 0);
+
+    let rejected = Command::new(env!("CARGO_BIN_EXE_situ"))
+        .arg("--repo")
+        .arg(&s.repo)
+        .arg("--home")
+        .arg(&s.home)
+        .arg("--state-dir")
+        .arg(&s.state)
+        .args(["watch", "--pull-drift", "--prefer-local", "--once", "a"])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(1));
+
+    fs::write(s.home.join("a"), "watched-edit\n").unwrap();
+    let pulled = s.run(
+        &["watch", "--pull-drift", "--once", "--json-events", "a"],
+        0,
+    );
+    assert_eq!(pulled["event"], "watch_pulled");
+    assert_eq!(fs::read(s.repo.join("a/src")).unwrap(), b"watched-edit\n");
+    s.run(&["status", "a"], 0);
+
+    fs::write(s.home.join("b"), "local-b\n").unwrap();
+    fs::write(s.repo.join("b/src"), "repo-b\n").unwrap();
+    let blocked = s.run(
+        &["watch", "--pull-drift", "--once", "--json-events", "b"],
+        3,
+    );
+    assert_eq!(blocked["event"], "watch_blocked");
+    assert_eq!(fs::read(s.repo.join("b/src")).unwrap(), b"repo-b\n");
+    assert_eq!(fs::read(s.home.join("b")).unwrap(), b"local-b\n");
+}
