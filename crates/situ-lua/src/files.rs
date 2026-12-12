@@ -228,21 +228,27 @@ pub(crate) fn reads(lua: &Lua) -> mlua::Result<Table> {
         "glob",
         lua.create_function(|_, (root, pattern): (String, String)| {
             let pat = glob::Pattern::new(&pattern).map_err(error)?;
+            let opt = glob::MatchOptions {
+                require_literal_separator: true,
+                ..Default::default()
+            };
             let root = plugin_path(&root);
-            let root = root.as_ref();
+            let mut walk = read_walk(root.as_ref()).min_depth(1);
+            let pat_path = Path::new(&pattern);
+            if !pattern.contains("**")
+                && pat_path
+                    .components()
+                    .all(|c| matches!(c, Component::Normal(_)))
+            {
+                walk = walk.max_depth(pat_path.components().count().min(64));
+            }
             let mut v = Vec::new();
-            for (i, e) in read_walk(root).min_depth(1).into_iter().enumerate() {
+            for (i, e) in walk.into_iter().enumerate() {
                 if i >= 8192 {
                     return Err(error("glob search too large"));
                 }
                 let e = e.map_err(error)?;
-                if pat.matches_path_with(
-                    e.path().strip_prefix(root).map_err(error)?,
-                    glob::MatchOptions {
-                        require_literal_separator: true,
-                        ..Default::default()
-                    },
-                ) {
+                if pat.matches_path_with(e.relative_path(), opt) {
                     v.push(string(e.path())?);
                 }
             }

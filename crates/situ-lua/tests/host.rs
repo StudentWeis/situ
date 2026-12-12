@@ -220,6 +220,46 @@ fn read_walk_follows_the_explicit_root_but_not_nested_links() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn shallow_lua_glob_skips_unreadable_nested_directories() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestoreMode(std::path::PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path();
+    let module = repo.join("lua/shallow");
+    let tree = repo.join("tree");
+    let blocked = tree.join("blocked");
+    fs::create_dir_all(&module)?;
+    fs::create_dir_all(&blocked)?;
+    fs::write(tree.join("top.txt"), "")?;
+    fs::write(blocked.join("deep.txt"), "")?;
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000))?;
+    let _guard = RestoreMode(blocked);
+    fs::write(
+        module.join("init.lua"),
+        r#"return {inspect=function(req)
+            return {glob=situ.fs.glob(req.root, "*.txt")}
+        end}"#,
+    )?;
+    let result = load(repo)?.call(
+        "shallow",
+        Method::Inspect,
+        &json!({"root": tree}),
+        &Context::default(),
+        None,
+    )?;
+    assert_eq!(result, json!({"glob": [tree.join("top.txt")]}));
+    Ok(())
+}
+
 #[test]
 fn pcall_catches_codec_errors_but_never_bypasses_instruction_limit() -> Result<()> {
     let tmp = tempfile::tempdir()?;
