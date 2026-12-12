@@ -2,7 +2,7 @@ use super::{Env, R, disk, err, metadata};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -165,29 +165,31 @@ pub(super) fn expand_resource(
             if !base.is_dir() {
                 return Err(err("E_SOURCE_TYPE", &base));
             }
-            let glob =
-                glob::Pattern::new(tail.to_str().ok_or_else(|| err("E_PATH_ENCODING", unit))?)
-                    .map_err(|_| err("E_GLOB", unit))?;
+            let tail_str = tail.to_str().ok_or_else(|| err("E_PATH_ENCODING", unit))?;
+            let glob = glob::Pattern::new(tail_str).map_err(|_| err("E_GLOB", unit))?;
             let opt = glob::MatchOptions {
                 require_literal_separator: true,
                 ..Default::default()
             };
-            let mut items = vec![];
-            // The prefix is already canonicalized and checked against the repository.
-            for item in walkdir::WalkDir::new(&base)
+            let mut walk = walkdir::WalkDir::new(&base)
                 .follow_root_links(false)
                 .follow_links(false)
                 .min_depth(1)
-                .sort_by_file_name()
+                .max_open(64)
+                .sort_by_file_name();
+            if !tail_str.contains("**")
+                && tail.components().all(|c| matches!(c, Component::Normal(_)))
             {
+                walk = walk.max_depth(tail.components().count());
+            }
+            let mut items = vec![];
+            // The prefix is already canonicalized and checked against the repository.
+            for item in walk {
                 let f = item.map_err(|_| err("E_GLOB_READ", &base))?;
                 if !f.file_type().is_file() {
                     continue;
                 }
-                let rel = f
-                    .path()
-                    .strip_prefix(&base)
-                    .map_err(|_| err("E_GLOB", &base))?;
+                let rel = f.relative_path();
                 if glob.matches_path_with(rel, opt) {
                     let raw = target.join(rel);
                     let p = disk(situ_pal::entry(&raw), &raw)?;

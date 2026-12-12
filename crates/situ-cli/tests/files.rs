@@ -142,6 +142,36 @@ fn recursive_glob_prunes_only_unchanged_links() {
     assert!(s.home.join("links/sub/two.ini").is_symlink());
 }
 #[test]
+fn shallow_source_glob_skips_unreadable_nested_directories() {
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let s = Site::new();
+    let srcdir = s.repo.join("u/srcdir");
+    let blocked = srcdir.join("blocked");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::write(srcdir.join("top.ini"), "top").unwrap();
+    fs::write(blocked.join("deep.ini"), "deep").unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    let _guard = RestoreMode(blocked);
+
+    fs::write(
+        s.repo.join("u/unit.toml"),
+        "[unit]\nname='u'\n[[resources]]\ntype='link'\nsource_glob='srcdir/*.ini'\ntarget_dir='${home}/links'\non_remove='prune'\n",
+    )
+    .unwrap();
+    s.run(&s.repo, &["apply"], 0);
+    assert_eq!(
+        fs::read_link(s.home.join("links/top.ini")).unwrap(),
+        srcdir.join("top.ini")
+    );
+    assert!(!s.home.join("links/blocked").exists());
+}
+#[test]
 fn disabling_feature_prunes_only_its_resource() {
     let s = Site::new();
     fs::write(
